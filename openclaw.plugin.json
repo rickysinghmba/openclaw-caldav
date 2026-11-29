@@ -1,0 +1,94 @@
+{
+  "id": "caldav",
+  "name": "CalDAV Calendar",
+  "description": "Read your calendar and add events on any CalDAV server: Nextcloud, Fastmail, iCloud, Radicale, Baikal and others. Read-only unless you allow more.",
+  "version": "0.1.0",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "server": {
+        "type": "string",
+        "description": "Address of your CalDAV server or account, starting with https://. For example https://cloud.example.org/remote.php/dav (Nextcloud), https://caldav.fastmail.com or https://caldav.icloud.com."
+      },
+      "username": {
+        "type": "string",
+        "description": "Calendar account user name. The CALDAV_USERNAME environment variable also works."
+      },
+      "password": {
+        "type": "string",
+        "description": "Password for the calendar account (sensitive). Use an app password where the service offers one. The CALDAV_PASSWORD environment variable also works."
+      },
+      "access": {
+        "type": "string",
+        "description": "What the agent may do: \"read\" (look only, the default), \"create\" (also add events) or \"full\" (also delete events)."
+      },
+      "calendars": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Names of the calendars the agent may use. Leave empty for every calendar on the account."
+      },
+      "defaultCalendar": {
+        "type": "string",
+        "description": "Calendar that new events go to when none is named."
+      },
+      "timezone": {
+        "type": "string",
+        "description": "Your time zone, for example Europe/Berlin. Default: this machine's time zone."
+      },
+      "allowInsecureHttp": {
+        "type": "boolean",
+        "description": "Allow a plain http server that is not on this machine. Leave off unless the network is trusted."
+      },
+      "timeoutSeconds": {
+        "type": "number",
+        "description": "How long to wait for the server. Default 20.",
+        "minimum": 1,
+        "maximum": 120
+      }
+    },
+    "additionalProperties": false
+  },
+  "activation": {
+    "onStartup": true
+  },
+  "contracts": {
+    "tools": [
+      "calendar_list_calendars",
+      "calendar_list_events",
+      "calendar_create_event",
+      "calendar_delete_event"
+    ]
+  },
+  "uiHints": {
+    "server": {
+      "label": "Calendar server",
+      "placeholder": "https://cloud.example.org/remote.php/dav"
+    },
+    "username": {
+      "label": "User name"
+    },
+    "password": {
+      "label": "Password or app password",
+      "sensitive": true
+    },
+    "access": {
+      "label": "What the agent may do",
+      "placeholder": "read"
+    },
+    "calendars": {
+      "label": "Calendars the agent may use"
+    },
+    "defaultCalendar": {
+      "label": "Calendar for new events"
+    },
+    "timezone": {
+      "label": "Time zone",
+      "placeholder": "Europe/Berlin"
+    }
+  },
+  "categories": [
+    "scheduling"
+  ]
+}

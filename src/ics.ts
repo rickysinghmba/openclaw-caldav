@@ -1,0 +1,339 @@
+import { randomUUID } from "node:crypto";
+import ICAL from "ical.js";
+import { addDays, formatDate, formatInZone, isValidTimeZone, wallTimeToInstant, type WallTime } from "./time.js";
+
+/** Longest text handed to the agent from one field of someone else's event. */
+const MAX_TITLE = 300;
+const MAX_LOCATION = 300;
+const MAX_DESCRIPTION = 1_000;
+/** Upper bound on recurrence steps for one event, so a broken rule cannot spin forever. */
+const MAX_RECURRENCE_STEPS = 50_000;
+
+export type CalendarEvent = {
+  uid: string;
+  title: string;
+  /** ISO 8601 with offset for timed events; YYYY-MM-DD for all-day events. */
+  start: string;
+  /** When a timed event ends. For an all-day event, its last day (inclusive). */
+  end: string;
+  allDay: boolean;
+  recurring: boolean;
+  location?: string;
+  description?: string;
+  status?: string;
+  /** Sort key: the start as milliseconds since the epoch. */
+  startMs: number;
+};
+
+/** Calendar text is written by other people. Keep it as plain, bounded data. */
+export function cleanText(value: unknown, max: number): string {
+  const text = String(value ?? "")
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+type IcalTime = InstanceType<typeof ICAL.Time>;
+type IcalComponent = InstanceType<typeof ICAL.Component>;
+
+function wallOf(time: IcalTime): WallTime {
+  return { year: time.year, month: time.month, day: time.day, hour: time.hour, minute: time.minute, second: time.second };
+}
+
+/** The zone a property's wall-clock time is written in: "UTC", an IANA name, or the fallback. */
+function zoneOfProperty(component: IcalComponent, name: string, fallback: string): string {
+  const property = component.getFirstProperty(name);
+  if (!property) {
+    return fallback;
+  }
+  const value = property.getFirstValue() as IcalTime | null;
+  if (value && typeof value === "object" && value.zone?.tzid === "UTC") {
+    return "UTC";
+  }
+  const tzid = property.getParameter("tzid");
+  const name0 = Array.isArray(tzid) ? tzid[0] : tzid;
+  return isValidTimeZone(name0) ? name0 : fallback;
+}
+
+function toInstant(time: IcalTime, zone: string): Date {
+  return wallTimeToInstant(wallOf(time), zone);
+}
+
+function buildOccurrence(params: {
+  component: IcalComponent;
+  uid: string;
+  start: IcalTime;
+  end: IcalTime;
+  startZone: string;
+  endZone: string;
+  displayZone: string;
+  recurring: boolean;
+}): CalendarEvent {
+  const { component, start, end } = params;
+  const title = cleanText(component.getFirstPropertyValue("summary"), MAX_TITLE) || "(no title)";
+  const location = cleanText(component.getFirstPropertyValue("location"), MAX_LOCATION);
+  const description = cleanText(component.getFirstPropertyValue("description"), MAX_DESCRIPTION);
+  const status = cleanText(component.getFirstPropertyValue("status"), 20).toLowerCase();
+  const shared = {
+    uid: params.uid,
+    title,
+    recurring: params.recurring,
+    ...(location ? { location } : {}),
+    ...(description ? { description } : {}),
+    ...(status ? { status } : {}),
+  };
+  if (start.isDate) {
+    // An all-day event belongs to a date, not an instant. Sort it at that date in the display zone.
+    let endDate = { year: end.year, month: end.month, day: end.day };
+    if (formatDate(endDate.year, endDate.month, endDate.day) <= formatDate(start.year, start.month, start.day)) {
+      endDate = addDays(start.year, start.month, start.day, 1);
+    }
+    // Calendar files store the day after the last day; people expect the last day itself.
+    const lastDay = addDays(endDate.year, endDate.month, endDate.day, -1);
+    return {
+      ...shared,
+      start: formatDate(start.year, start.month, start.day),
+      end: formatDate(lastDay.year, lastDay.month, lastDay.day),
+      allDay: true,
+      startMs: wallTimeToInstant(
+        { year: start.year, month: start.month, day: start.day, hour: 0, minute: 0, second: 0 },
+        params.displayZone,
+      ).getTime(),
+    };
+  }
+  const startInstant = toInstant(start, params.startZone);
+  let endInstant = toInstant(end, params.endZone);
+  if (endInstant.getTime() < startInstant.getTime()) {
+    endInstant = startInstant;
+  }
+  return {
+    ...shared,
+    start: formatInZone(startInstant, params.displayZone),
+    end: formatInZone(endInstant, params.displayZone),
+    allDay: false,
+    startMs: startInstant.getTime(),
+  };
+}
+
+function endMs(event: CalendarEvent, displayZone: string): number {
+  if (!event.allDay) {
+    return new Date(event.end).getTime();
+  }
+  const [year, month, day] = event.end.split("-").map(Number) as [number, number, number];
+  const after = addDays(year, month, day, 1);
+  return wallTimeToInstant({ ...after, hour: 0, minute: 0, second: 0 }, displayZone).getTime();
+}
+
+/**
+ * Reads one calendar object (the text of an .ics resource) and returns the events
+ * that overlap the range, with repeating events expanded into single occurrences.
+ */
+export function eventsInRange(
+  icsText: string,
+  options: { rangeStart: Date; rangeEnd: Date; displayZone: string; maxOccurrences: number },
+): CalendarEvent[] {
+  let root: IcalComponent;
+  try {
+    root = new ICAL.Component(ICAL.parse(icsText));
+  } catch {
+    return [];
+  }
+  const byUid = new Map<string, { master?: IcalComponent; exceptions: IcalComponent[] }>();
+  for (const vevent of root.getAllSubcomponents("vevent")) {
+    const uid = cleanText(vevent.getFirstPropertyValue("uid"), 500);
+    if (!uid) {
+      continue;
+    }
+    const entry = byUid.get(uid) ?? { exceptions: [] };
+    if (vevent.hasProperty("recurrence-id")) {
+      entry.exceptions.push(vevent);
+    } else {
+      entry.master = vevent;
+    }
+    byUid.set(uid, entry);
+  }
+
+  const results: CalendarEvent[] = [];
+  const rangeStart = options.rangeStart.getTime();
+  const rangeEnd = options.rangeEnd.getTime();
+  const overlaps = (event: CalendarEvent) =>
+    event.startMs < rangeEnd && Math.max(endMs(event, options.displayZone), event.startMs + 1) > rangeStart;
+
+  for (const [uid, entry] of byUid) {
+    if (results.length >= options.maxOccurrences) {
+      break;
+    }
+    try {
+      if (!entry.master) {
+        // Only changed occurrences were returned (the series itself is elsewhere): show them as they are.
+        for (const exception of entry.exceptions) {
+          const event = new ICAL.Event(exception);
+          const occurrence = buildOccurrence({
+            component: exception,
+            uid,
+            start: event.startDate,
+            end: event.endDate,
+            startZone: zoneOfProperty(exception, "dtstart", options.displayZone),
+            endZone: zoneOfProperty(exception, exception.hasProperty("dtend") ? "dtend" : "dtstart", options.displayZone),
+            displayZone: options.displayZone,
+            recurring: true,
+          });
+          if (overlaps(occurrence)) {
+            results.push(occurrence);
+          }
+        }
+        continue;
+      }
+      const master = entry.master;
+      const event = new ICAL.Event(master, { exceptions: entry.exceptions, strictExceptions: false });
+      if (!event.startDate) {
+        continue;
+      }
+      const startZone = zoneOfProperty(master, "dtstart", options.displayZone);
+      const endZone = zoneOfProperty(master, master.hasProperty("dtend") ? "dtend" : "dtstart", options.displayZone);
+      if (!event.isRecurring()) {
+        const occurrence = buildOccurrence({
+          component: master,
+          uid,
+          start: event.startDate,
+          end: event.endDate,
+          startZone,
+          endZone,
+          displayZone: options.displayZone,
+          recurring: false,
+        });
+        if (overlaps(occurrence)) {
+          results.push(occurrence);
+        }
+        continue;
+      }
+      const iterator = event.iterator();
+      for (let step = 0; step < MAX_RECURRENCE_STEPS && results.length < options.maxOccurrences; step += 1) {
+        const next = iterator.next();
+        if (!next) {
+          break;
+        }
+        const details = event.getOccurrenceDetails(next);
+        const item = details.item.component;
+        const changed = item !== master;
+        const occurrence = buildOccurrence({
+          component: item,
+          uid,
+          start: details.startDate,
+          end: details.endDate,
+          startZone: changed ? zoneOfProperty(item, "dtstart", options.displayZone) : startZone,
+          endZone: changed
+            ? zoneOfProperty(item, item.hasProperty("dtend") ? "dtend" : "dtstart", options.displayZone)
+            : endZone,
+          displayZone: options.displayZone,
+          recurring: true,
+        });
+        // Occurrences come in the order of the original series; one moved by an exception can
+        // land anywhere, so only an unchanged occurrence past the range ends the walk.
+        if (!changed && occurrence.startMs >= rangeEnd) {
+          break;
+        }
+        if (overlaps(occurrence)) {
+          results.push(occurrence);
+        }
+      }
+    } catch {
+      // One unreadable event must not hide the rest of the calendar.
+      continue;
+    }
+  }
+  return results;
+}
+
+/** The title of the first event in a calendar object, for confirmations. */
+export function firstEventTitle(icsText: string): string {
+  try {
+    const root = new ICAL.Component(ICAL.parse(icsText));
+    const vevents = root.getAllSubcomponents("vevent");
+    const master = vevents.find((vevent) => !vevent.hasProperty("recurrence-id")) ?? vevents[0];
+    return cleanText(master?.getFirstPropertyValue("summary"), MAX_TITLE) || "(no title)";
+  } catch {
+    return "(no title)";
+  }
+}
+
+/** True when the calendar object holds a repeating event or a changed occurrence of one. */
+export function isSeries(icsText: string): boolean {
+  try {
+    const root = new ICAL.Component(ICAL.parse(icsText));
+    return root
+      .getAllSubcomponents("vevent")
+      .some((vevent) => vevent.hasProperty("rrule") || vevent.hasProperty("rdate") || vevent.hasProperty("recurrence-id"));
+  } catch {
+    return true; // unreadable: ask for confirmation rather than assume it is a single event
+  }
+}
+
+function escapeText(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/\n/g, "\\n").replace(/;/g, "\;").replace(/,/g, "\\,");
+}
+
+/** Folds a content line at 75 octets, as RFC 5545 requires. */
+function foldLine(line: string): string {
+  const bytes = Buffer.from(line, "utf8");
+  if (bytes.length <= 75) {
+    return line;
+  }
+  const parts: string[] = [];
+  let current = "";
+  let size = 0;
+  for (const char of line) {
+    const charSize = Buffer.byteLength(char, "utf8");
+    const limit = parts.length === 0 ? 75 : 74;
+    if (size + charSize > limit) {
+      parts.push(current);
+      current = char;
+      size = charSize;
+    } else {
+      current += char;
+      size += charSize;
+    }
+  }
+  parts.push(current);
+  return parts.join("\r\n ");
+}
+
+function utcStamp(instant: Date): string {
+  return instant.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+}
+
+export type NewEvent = {
+  title: string;
+  description?: string;
+  location?: string;
+} & (
+  | { allDay: true; startDate: { year: number; month: number; day: number }; endDate: { year: number; month: number; day: number } }
+  | { allDay: false; start: Date; end: Date }
+);
+
+/** Builds the text of a new single event. Times are written in UTC, so no zone data is needed. */
+export function buildEventIcs(event: NewEvent, now: Date = new Date()): { uid: string; ics: string } {
+  const uid = `${randomUUID()}@openclaw-caldav`;
+  const compact = (date: { year: number; month: number; day: number }) =>
+    formatDate(date.year, date.month, date.day).replace(/-/g, "");
+  const lines = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//openclaw-caldav//EN",
+    "CALSCALE:GREGORIAN",
+    "BEGIN:VEVENT",
+    `UID:${uid}`,
+    `DTSTAMP:${utcStamp(now)}`,
+    ...(event.allDay
+      ? [`DTSTART;VALUE=DATE:${compact(event.startDate)}`, `DTEND;VALUE=DATE:${compact(event.endDate)}`]
+      : [`DTSTART:${utcStamp(event.start)}`, `DTEND:${utcStamp(event.end)}`]),
+    `SUMMARY:${escapeText(cleanText(event.title, MAX_TITLE))}`,
+    ...(event.location ? [`LOCATION:${escapeText(cleanText(event.location, MAX_LOCATION))}`] : []),
+    ...(event.description ? [`DESCRIPTION:${escapeText(cleanText(event.description, 4_000))}`] : []),
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ];
+  return { uid, ics: `${lines.map(foldLine).join("\r\n")}\r\n` };
+}
