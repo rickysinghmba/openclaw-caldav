@@ -124,6 +124,8 @@ Settings go under `plugins.entries.caldav.config`.
 - **Event text is treated as data.** Titles, locations and descriptions can come from anyone who
   sends you an invitation. They are shortened, stripped of control characters, and passed to the
   agent with a note that they are information and not instructions.
+- **Answers are size-limited as they arrive.** A server that sends more than 8 MB is cut off
+  mid-transfer, so it can't fill the gateway's memory.
 - **Server error text is not passed on.** If the server refuses a request, the agent gets a short
   message and a status code, never the server's own words.
 - **Deleting a series needs a second step.** Deleting a repeating event removes every occurrence,

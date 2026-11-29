@@ -3,7 +3,7 @@ import { once } from "node:events";
 import http from "node:http";
 import { test } from "node:test";
 import { createEvent } from "../dist/calendar.js";
-import { davRequest, parseMultistatus } from "../dist/dav.js";
+import { davRequest, parseMultistatus, readBounded } from "../dist/dav.js";
 import { buildEventIcs, cleanText, eventsInRange, isSeries } from "../dist/ics.js";
 import { CaldavError, resolveSettings } from "../dist/settings.js";
 import { formatInZone, parseWhen, wallTimeToInstant } from "../dist/time.js";
@@ -238,4 +238,46 @@ test("adding events is refused in read-only mode before the server is contacted"
   const settings = resolveSettings({ ...base, server: `http://127.0.0.1:${server.address().port}/` }, {});
   await assert.rejects(createEvent(settings, { title: "x", start: "2026-12-03T15:00" }), (error) => error.code === "not_allowed");
   assert.equal(requests, 0);
+});
+
+test("an oversized answer is cut off while it streams, not after it is fully in memory", async (t) => {
+  let sent = 0;
+  let closedEarly = false;
+  const chunk = Buffer.alloc(256 * 1024, "a");
+  const server = http.createServer((req, res) => {
+    // No Content-Length: the body is streamed in chunks and would total 256 MB.
+    res.writeHead(207, { "Content-Type": "application/xml" });
+    let remaining = 1000;
+    const push = () => {
+      while (remaining > 0) {
+        remaining -= 1;
+        sent += chunk.byteLength;
+        if (!res.write(chunk)) {
+          res.once("drain", push);
+          return;
+        }
+      }
+      res.end();
+    };
+    res.on("close", () => {
+      closedEarly = remaining > 0;
+    });
+    push();
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const settings = resolveSettings({ ...base, server: `http://127.0.0.1:${server.address().port}/` }, {});
+  await assert.rejects(davRequest(settings, { method: "REPORT", url: settings.server }), (error) => error.code === "too_large");
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(closedEarly, true, "the transfer was stopped before the server finished");
+  assert.ok(sent < 64 * 1024 * 1024, `the server had sent ${sent} bytes when it was cut off`);
+
+  // The reader itself: under the limit passes, one byte over fails.
+  assert.equal(await readBounded(new Response("x".repeat(100)), 100), "x".repeat(100));
+  await assert.rejects(readBounded(new Response("x".repeat(101)), 100), (error) => error.code === "too_large");
+  assert.equal(await readBounded(new Response(null, { status: 204 }), 100), "");
 });

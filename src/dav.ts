@@ -81,14 +81,42 @@ export async function davRequest(settings: CaldavSettings, request: DavRequest):
       await response.body?.cancel().catch(() => undefined);
       throw new CaldavError("too_large", "The calendar server's answer is too large. Ask for a shorter time range.");
     }
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > MAX_RESPONSE_BYTES) {
-      throw new CaldavError("too_large", "The calendar server's answer is too large. Ask for a shorter time range.");
-    }
+    const body = await readBounded(response, MAX_RESPONSE_BYTES);
     const etag = response.headers.get("etag") ?? undefined;
-    return { status: response.status, body: buffer.toString("utf8"), url, ...(etag ? { etag } : {}) };
+    return { status: response.status, body, url, ...(etag ? { etag } : {}) };
   }
   throw new CaldavError("redirect_refused", "The calendar server redirected too many times.");
+}
+
+/**
+ * Reads a response body while counting bytes, and stops the transfer as soon as the limit
+ * is passed. A server that sends more than it should (or never stops) cannot make the
+ * gateway hold the whole body in memory.
+ */
+export async function readBounded(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    return "";
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new CaldavError("too_large", "The calendar server's answer is too large. Ask for a shorter time range.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function expectStatus(response: DavResponse, allowed: readonly number[], what: string): void {

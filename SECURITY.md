@@ -18,6 +18,7 @@ and calendar contents out of the report.
   machine). Redirects to another host are refused.
 - The agent can only do what `access` allows, and only in the calendars it is allowed to use.
 - Nothing the server writes in an error message reaches the agent.
+- A server cannot make the gateway hold more than a fixed amount of its answer in memory.
 - Text from events is passed to the agent as bounded data, with a note that it is not instructions.
 
 A report that breaks one of these is in scope.
