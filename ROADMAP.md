@@ -3,12 +3,27 @@
 Plans, not promises. Order can change with feedback, so please open an issue if something here
 matters to you or is missing.
 
+## Shipped
+
+- 0.1: list calendars and events, add and delete events, read-only by default.
+- Limits on answer size and on the work one request can cause.
+
+## Ready for the next release
+
+- 0.1.3 hardening, already in this repository: calendar text is parsed in a worker thread that
+  is stopped from outside if it overruns, with fixed limits on what one request gathers.
+
+## Now: other servers
+
+- Test against Nextcloud, Fastmail, iCloud and Baïkal, and fix what differs. Only Radicale is
+  tested today.
+
 ## Next
 
-- Test against Nextcloud, Fastmail, iCloud and Baikal, and fix what differs.
 - Change an event: move it, rename it, or change one occurrence of a repeating event.
 - Add repeating events.
 - Delete a single occurrence of a repeating event instead of the whole series.
+- Follow old repeating series from near the requested range instead of from their start.
 
 ## Later
 
