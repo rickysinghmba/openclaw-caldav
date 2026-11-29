@@ -2,7 +2,7 @@
   "id": "caldav",
   "name": "CalDAV Calendar",
   "description": "Read your calendar and add events on any CalDAV server: Nextcloud, Fastmail, iCloud, Radicale, Baikal and others. Read-only unless you allow more.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "configSchema": {
     "type": "object",
     "properties": {

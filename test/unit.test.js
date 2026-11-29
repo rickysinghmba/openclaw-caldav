@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { createEvent } from "../dist/calendar.js";
 import { davRequest, parseMultistatus, readBounded } from "../dist/dav.js";
 import { buildEventIcs, cleanText, createWorkBudget, eventsInRange, isSeries } from "../dist/ics.js";
+import { expandIsolated, inspectIsolated } from "../dist/isolate.js";
 import { CaldavError, resolveSettings } from "../dist/settings.js";
 import { formatInZone, parseWhen, wallTimeToInstant } from "../dist/time.js";
 
@@ -315,4 +316,94 @@ test("the work one request can cause is capped, and the event loop keeps running
   const week = await eventsInRange(vcal(series[0]), { ...range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC"), budget: normal });
   assert.equal(week.length, 7);
   assert.equal(normal.exhausted, false);
+});
+
+const expandRequest = (ics, extra = {}) => ({
+  objects: [{ ics, calendar: "Test" }],
+  rangeStartMs: Date.parse("2026-12-01T00:00:00Z"),
+  rangeEndMs: Date.parse("2026-12-08T00:00:00Z"),
+  displayZone: "UTC",
+  maxEvents: 2000,
+  ...extra,
+});
+
+test("calendar text is parsed in a worker thread and gives the same results", async () => {
+  const ics = vcal(
+    vevent("UID:w", "SUMMARY:Team", "DTSTART:20261130T090000Z", "DTEND:20261130T100000Z", "RRULE:FREQ=DAILY;COUNT=5"),
+    vevent("UID:x", "SUMMARY:Dentist", "DTSTART:20261203T150000Z", "DTEND:20261203T154500Z", "LOCATION:Main St"),
+  );
+  const result = await expandIsolated(expandRequest(ics));
+  assert.equal(result.incomplete, false);
+  assert.deepEqual(
+    result.events.map((event) => [event.title, event.start, event.calendar]).sort((a, b) => a[1].localeCompare(b[1])),
+    [
+      ["Team", "2026-12-01T09:00:00+00:00", "Test"],
+      ["Team", "2026-12-02T09:00:00+00:00", "Test"],
+      ["Team", "2026-12-03T09:00:00+00:00", "Test"],
+      ["Dentist", "2026-12-03T15:00:00+00:00", "Test"],
+      ["Team", "2026-12-04T09:00:00+00:00", "Test"],
+    ],
+  );
+  const searched = await expandIsolated(expandRequest(ics, { needle: "main st" }));
+  assert.deepEqual(searched.events.map((event) => event.title), ["Dentist"]);
+  assert.deepEqual(await inspectIsolated(ics), { title: "Team", series: true });
+  assert.deepEqual(await inspectIsolated("garbage"), { title: "(no title)", series: true });
+});
+
+test("hostile calendars are cut off, reported as incomplete, and never block the gateway", async () => {
+  // Many series that fire every second and started decades ago: billions of steps if followed.
+  const series = [];
+  for (let index = 0; index < 300; index += 1) {
+    series.push(vevent(`UID:h${index}`, "SUMMARY:Flood", "DTSTART:19900101T000000Z", "DURATION:PT1S", "RRULE:FREQ=SECONDLY"));
+  }
+  const hostile = vcal(...series);
+  let ticks = 0;
+  let longestGap = 0;
+  let last = Date.now();
+  const timer = setInterval(() => {
+    const now = Date.now();
+    longestGap = Math.max(longestGap, now - last);
+    last = now;
+    ticks += 1;
+  }, 5);
+  const started = Date.now();
+  const result = await expandIsolated(expandRequest(hostile));
+  const elapsed = Date.now() - started;
+  clearInterval(timer);
+  assert.equal(result.incomplete, true);
+  assert.ok(elapsed < 8_000, `took ${elapsed} ms`);
+  assert.ok(ticks > 5, "the main thread kept running");
+  assert.ok(longestGap < 500, `the main thread was held for ${longestGap} ms`);
+
+  // One runaway series is reported, not silently dropped.
+  const one = await expandIsolated(expandRequest(vcal(series[0])));
+  assert.deepEqual([one.events.length, one.incomplete], [0, true]);
+
+  // A small collection limit stops early and says so.
+  const daily = vcal(vevent("UID:d", "SUMMARY:Daily", "DTSTART:20261101T100000Z", "DURATION:PT1H", "RRULE:FREQ=HOURLY"));
+  const capped = await expandIsolated(expandRequest(daily, { maxEvents: 10 }));
+  assert.deepEqual([capped.events.length, capped.incomplete], [10, true]);
+});
+
+test("a job that runs past the hard limit is stopped from outside, and cancelling stops it at once", async () => {
+  const series = [];
+  for (let index = 0; index < 300; index += 1) {
+    series.push(vevent(`UID:t${index}`, "SUMMARY:Slow", "DTSTART:19900101T000000Z", "DURATION:PT1S", "RRULE:FREQ=SECONDLY"));
+  }
+  // Give the worker a huge allowance so only the outside limit can stop it.
+  const greedy = expandRequest(vcal(...series), { maxSteps: 2_000_000_000, maxMillis: 600_000 });
+
+  const started = Date.now();
+  await assert.rejects(expandIsolated(greedy, { timeoutMs: 400 }), (error) => error.code === "too_much_work");
+  assert.ok(Date.now() - started < 3_000, "stopped close to the hard limit");
+
+  const controller = new AbortController();
+  const cancelStarted = Date.now();
+  setTimeout(() => controller.abort(new Error("turn cancelled")), 150);
+  await assert.rejects(expandIsolated(greedy, { signal: controller.signal, timeoutMs: 60_000 }), /turn cancelled/);
+  assert.ok(Date.now() - cancelStarted < 3_000, "stopped soon after the cancel");
+
+  const already = new AbortController();
+  already.abort(new Error("cancelled before start"));
+  await assert.rejects(expandIsolated(greedy, { signal: already.signal }), /cancelled before start/);
 });

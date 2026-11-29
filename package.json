@@ -1,6 +1,6 @@
 {
   "name": "openclaw-caldav",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "CalDAV calendar tools for OpenClaw: let your agent read your calendar and add events on Nextcloud, Fastmail, iCloud, Radicale, Baikal or any CalDAV server, with the password kept in config.",
   "type": "module",
   "license": "MIT",

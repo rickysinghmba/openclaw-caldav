@@ -10,16 +10,26 @@ const MAX_DESCRIPTION = 1_000;
 const MAX_RECURRENCE_STEPS = 20_000;
 /** How many recurrence steps run before control goes back to the event loop. */
 const YIELD_EVERY_STEPS = 1_000;
+/** Most events read from one calendar object. Real objects hold one event and its exceptions. */
+const MAX_EVENTS_PER_OBJECT = 2_000;
 
 /**
  * Work allowance shared by everything one request reads: every calendar, every event.
  * Calendar data comes from a server and from people who send invitations, so the total
  * work it can cause is capped, by step count and by time.
  */
-export type WorkBudget = { stepsLeft: number; deadline: number; exhausted: boolean; sinceYield: number };
+export type WorkBudget = {
+  stepsLeft: number;
+  deadline: number;
+  /** The allowance ran out; nothing further is processed. */
+  exhausted: boolean;
+  /** Something was skipped or cut short, so the result may be missing events. */
+  cutShort: boolean;
+  sinceYield: number;
+};
 
-export function createWorkBudget(maxSteps = 200_000, maxMillis = 5_000, now: number = Date.now()): WorkBudget {
-  return { stepsLeft: maxSteps, deadline: now + maxMillis, exhausted: false, sinceYield: 0 };
+export function createWorkBudget(maxSteps = 200_000, maxMillis = 4_000, now: number = Date.now()): WorkBudget {
+  return { stepsLeft: maxSteps, deadline: now + maxMillis, exhausted: false, cutShort: false, sinceYield: 0 };
 }
 
 /** Spends one step. Returns false once the allowance is used up. Yields to the event loop regularly. */
@@ -34,11 +44,13 @@ async function spend(budget: WorkBudget): Promise<boolean> {
     await new Promise<void>((resolve) => setImmediate(resolve));
     if (Date.now() > budget.deadline) {
       budget.exhausted = true;
+      budget.cutShort = true;
       return false;
     }
   }
   if (budget.stepsLeft <= 0) {
     budget.exhausted = true;
+    budget.cutShort = true;
     return false;
   }
   return true;
@@ -180,7 +192,12 @@ export async function eventsInRange(
     return [];
   }
   const byUid = new Map<string, { master?: IcalComponent; exceptions: IcalComponent[] }>();
-  for (const vevent of root.getAllSubcomponents("vevent")) {
+  let vevents = root.getAllSubcomponents("vevent");
+  if (vevents.length > MAX_EVENTS_PER_OBJECT) {
+    vevents = vevents.slice(0, MAX_EVENTS_PER_OBJECT);
+    budget.cutShort = true;
+  }
+  for (const vevent of vevents) {
     const uid = cleanText(vevent.getFirstPropertyValue("uid"), 500);
     if (!uid) {
       continue;
@@ -249,7 +266,13 @@ export async function eventsInRange(
         continue;
       }
       const iterator = event.iterator();
-      for (let step = 0; step < MAX_RECURRENCE_STEPS && results.length < options.maxOccurrences; step += 1) {
+      for (let step = 0; results.length < options.maxOccurrences; step += 1) {
+        if (step >= MAX_RECURRENCE_STEPS) {
+          // The series runs too long (or too often) to follow up to the range: say so
+          // rather than silently show nothing for it.
+          budget.cutShort = true;
+          break;
+        }
         if (!(await spend(budget))) {
           break;
         }
@@ -287,6 +310,63 @@ export async function eventsInRange(
     }
   }
   return results;
+}
+
+export type ExpandRequest = {
+  objects: Array<{ ics: string; calendar: string }>;
+  rangeStartMs: number;
+  rangeEndMs: number;
+  displayZone: string;
+  /** Lower-cased text to look for in title, location and description. */
+  needle?: string;
+  /** Most events collected before the result is marked incomplete. */
+  maxEvents: number;
+  maxSteps?: number;
+  maxMillis?: number;
+};
+
+export type ExpandResult = { events: Array<CalendarEvent & { calendar: string }>; incomplete: boolean };
+
+/** Expands every calendar object of one request under a single work allowance. */
+export async function expandObjects(request: ExpandRequest): Promise<ExpandResult> {
+  const budget = createWorkBudget(request.maxSteps, request.maxMillis);
+  const events: ExpandResult["events"] = [];
+  let incomplete = false;
+  for (const object of request.objects) {
+    if (budget.exhausted) {
+      incomplete = true;
+      break;
+    }
+    const found = await eventsInRange(object.ics, {
+      rangeStart: new Date(request.rangeStartMs),
+      rangeEnd: new Date(request.rangeEndMs),
+      displayZone: request.displayZone,
+      maxOccurrences: request.maxEvents - events.length + 1,
+      budget,
+    });
+    for (const event of found) {
+      if (
+        request.needle &&
+        ![event.title, event.location ?? "", event.description ?? ""].some((text) => text.toLowerCase().includes(request.needle as string))
+      ) {
+        continue;
+      }
+      if (events.length >= request.maxEvents) {
+        incomplete = true;
+        break;
+      }
+      events.push({ ...event, calendar: object.calendar });
+    }
+    if (events.length >= request.maxEvents && incomplete) {
+      break;
+    }
+  }
+  return { events, incomplete: incomplete || budget.cutShort };
+}
+
+/** What a delete needs to know about a calendar object. */
+export function inspectObject(icsText: string): { title: string; series: boolean } {
+  return { title: firstEventTitle(icsText), series: isSeries(icsText) };
 }
 
 /** The title of the first event in a calendar object, for confirmations. */
