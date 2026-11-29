@@ -106,6 +106,7 @@ export default defineToolPlugin({
           rangeEnd: Type.String(),
           events: Type.Array(eventSchema),
           truncated: Type.Boolean(),
+          incomplete: Type.Boolean(),
           note: Type.String(),
         },
         { additionalProperties: false },

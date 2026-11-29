@@ -4,7 +4,7 @@ import http from "node:http";
 import { test } from "node:test";
 import { createEvent } from "../dist/calendar.js";
 import { davRequest, parseMultistatus, readBounded } from "../dist/dav.js";
-import { buildEventIcs, cleanText, eventsInRange, isSeries } from "../dist/ics.js";
+import { buildEventIcs, cleanText, createWorkBudget, eventsInRange, isSeries } from "../dist/ics.js";
 import { CaldavError, resolveSettings } from "../dist/settings.js";
 import { formatInZone, parseWhen, wallTimeToInstant } from "../dist/time.js";
 
@@ -19,7 +19,7 @@ const range = (start, end, zone = BERLIN, max = 500) => ({
 const vcal = (...events) => ["BEGIN:VCALENDAR", "VERSION:2.0", ...events.flat(), "END:VCALENDAR"].join("\r\n");
 const vevent = (...lines) => ["BEGIN:VEVENT", ...lines, "END:VEVENT"];
 
-test("wall-clock times convert to the right instant, including across clock changes", () => {
+test("wall-clock times convert to the right instant, including across clock changes", async () => {
   assert.equal(wallTimeToInstant({ year: 2026, month: 1, day: 15, hour: 9, minute: 0, second: 0 }, BERLIN).toISOString(), "2026-01-15T08:00:00.000Z");
   assert.equal(wallTimeToInstant({ year: 2026, month: 7, day: 15, hour: 9, minute: 0, second: 0 }, BERLIN).toISOString(), "2026-07-15T07:00:00.000Z");
   // 02:30 does not exist on the night clocks go forward; it resolves to just after the change.
@@ -29,7 +29,7 @@ test("wall-clock times convert to the right instant, including across clock chan
   assert.equal(formatInZone(new Date("2026-12-03T14:00:00Z"), "America/New_York"), "2026-12-03T09:00:00-05:00");
 });
 
-test("dates and times typed by an agent are read strictly", () => {
+test("dates and times typed by an agent are read strictly", async () => {
   assert.deepEqual(parseWhen("2026-12-03", BERLIN), { kind: "date", year: 2026, month: 12, day: 3 });
   assert.equal(parseWhen("2026-12-03T15:00", BERLIN).instant.toISOString(), "2026-12-03T14:00:00.000Z");
   assert.equal(parseWhen("2026-12-03 15:00:30", BERLIN).instant.toISOString(), "2026-12-03T14:00:30.000Z");
@@ -40,14 +40,14 @@ test("dates and times typed by an agent are read strictly", () => {
   }
 });
 
-test("single events are read in their own time zone and shown in the user's", () => {
+test("single events are read in their own time zone and shown in the user's", async () => {
   const ics = vcal(
     vevent("UID:a", "SUMMARY:Call", "DTSTART;TZID=America/New_York:20261203T090000", "DTEND;TZID=America/New_York:20261203T093000"),
     vevent("UID:b", "SUMMARY:Standup", "DTSTART:20261203T080000Z", "DTEND:20261203T081500Z"),
     vevent("UID:c", "SUMMARY:Lunch", "DTSTART:20261203T120000", "DURATION:PT1H"),
     vevent("UID:d", "SUMMARY:Odd zone", "DTSTART;TZID=Not/AZone:20261203T180000", "DTEND;TZID=Not/AZone:20261203T190000"),
   );
-  const events = eventsInRange(ics, range("2026-12-03T00:00:00+01:00", "2026-12-04T00:00:00+01:00"));
+  const events = await eventsInRange(ics, range("2026-12-03T00:00:00+01:00", "2026-12-04T00:00:00+01:00"));
   const byUid = Object.fromEntries(events.map((event) => [event.uid, event]));
   assert.equal(byUid.a.start, "2026-12-03T15:00:00+01:00");
   assert.equal(byUid.a.end, "2026-12-03T15:30:00+01:00");
@@ -58,19 +58,19 @@ test("single events are read in their own time zone and shown in the user's", ()
   assert.equal(byUid.d.start, "2026-12-03T18:00:00+01:00");
 });
 
-test("all-day events report their last day, not the day after", () => {
+test("all-day events report their last day, not the day after", async () => {
   const ics = vcal(vevent("UID:a", "SUMMARY:Trip", "DTSTART;VALUE=DATE:20261204", "DTEND;VALUE=DATE:20261206"));
-  const [event] = eventsInRange(ics, range("2026-12-01T00:00:00+01:00", "2026-12-10T00:00:00+01:00"));
+  const [event] = await eventsInRange(ics, range("2026-12-01T00:00:00+01:00", "2026-12-10T00:00:00+01:00"));
   assert.deepEqual([event.allDay, event.start, event.end], [true, "2026-12-04", "2026-12-05"]);
-  assert.equal(eventsInRange(ics, range("2026-12-06T00:00:00+01:00", "2026-12-07T00:00:00+01:00")).length, 0);
-  assert.equal(eventsInRange(ics, range("2026-12-05T12:00:00+01:00", "2026-12-05T13:00:00+01:00")).length, 1);
+  assert.equal((await eventsInRange(ics, range("2026-12-06T00:00:00+01:00", "2026-12-07T00:00:00+01:00"))).length, 0);
+  assert.equal((await eventsInRange(ics, range("2026-12-05T12:00:00+01:00", "2026-12-05T13:00:00+01:00"))).length, 1);
 });
 
-test("a weekly event keeps its clock time when the clocks change", () => {
+test("a weekly event keeps its clock time when the clocks change", async () => {
   const ics = vcal(
     vevent("UID:w", "SUMMARY:Team", `DTSTART;TZID=${BERLIN}:20261019T090000`, `DTEND;TZID=${BERLIN}:20261019T100000`, "RRULE:FREQ=WEEKLY;COUNT=4"),
   );
-  const events = eventsInRange(ics, range("2026-10-01T00:00:00Z", "2026-12-01T00:00:00Z"));
+  const events = await eventsInRange(ics, range("2026-10-01T00:00:00Z", "2026-12-01T00:00:00Z"));
   assert.deepEqual(
     events.map((event) => event.start),
     ["2026-10-19T09:00:00+02:00", "2026-10-26T09:00:00+01:00", "2026-11-02T09:00:00+01:00", "2026-11-09T09:00:00+01:00"],
@@ -79,12 +79,12 @@ test("a weekly event keeps its clock time when the clocks change", () => {
   assert.equal(isSeries(ics), true);
 });
 
-test("skipped and moved occurrences of a repeating event are honoured", () => {
+test("skipped and moved occurrences of a repeating event are honoured", async () => {
   const ics = vcal(
     vevent("UID:r", "SUMMARY:Daily", "DTSTART:20261201T100000Z", "DTEND:20261201T103000Z", "RRULE:FREQ=DAILY;COUNT=5", "EXDATE:20261202T100000Z"),
     vevent("UID:r", "SUMMARY:Daily (moved)", "RECURRENCE-ID:20261203T100000Z", "DTSTART:20261203T150000Z", "DTEND:20261203T153000Z"),
   );
-  const events = eventsInRange(ics, range("2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z", "UTC"));
+  const events = await eventsInRange(ics, range("2026-12-01T00:00:00Z", "2026-12-10T00:00:00Z", "UTC"));
   assert.deepEqual(
     events.map((event) => [event.title, event.start]).sort((a, b) => a[1].localeCompare(b[1])),
     [
@@ -96,23 +96,23 @@ test("skipped and moved occurrences of a repeating event are honoured", () => {
   );
 });
 
-test("a long-running series is only expanded inside the range, and results are capped", () => {
+test("a long-running series is only expanded inside the range, and results are capped", async () => {
   const ics = vcal(vevent("UID:d", "SUMMARY:Daily", "DTSTART:20150101T100000Z", "DTEND:20150101T101500Z", "RRULE:FREQ=DAILY"));
-  const week = eventsInRange(ics, range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC"));
+  const week = await eventsInRange(ics, range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC"));
   assert.equal(week.length, 7);
-  assert.equal(eventsInRange(ics, range("2026-01-01T00:00:00Z", "2026-12-31T00:00:00Z", "UTC", 10)).length, 10);
+  assert.equal((await eventsInRange(ics, range("2026-01-01T00:00:00Z", "2026-12-31T00:00:00Z", "UTC", 10))).length, 10);
 });
 
-test("text from events is bounded and stripped of control characters", () => {
+test("text from events is bounded and stripped of control characters", async () => {
   assert.equal(cleanText("a\u0000b\u001bc\u007f", 50), "abc");
   assert.equal(cleanText("x".repeat(400), 300).length, 301);
   const ics = vcal(vevent("UID:t", `SUMMARY:${"y".repeat(1000)}`, `DESCRIPTION:${"z".repeat(5000)}`, "DTSTART:20261203T100000Z"));
-  const [event] = eventsInRange(ics, range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z", "UTC"));
+  const [event] = await eventsInRange(ics, range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z", "UTC"));
   assert.ok(event.title.length <= 301 && event.description.length <= 1001);
-  assert.deepEqual(eventsInRange("this is not a calendar", range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z")), []);
+  assert.deepEqual(await eventsInRange("this is not a calendar", range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z")), []);
 });
 
-test("new events are written with escaped text and folded lines, and read back the same", () => {
+test("new events are written with escaped text and folded lines, and read back the same", async () => {
   const title = "Dentist; bring card, please \\ ok";
   const description = `First line\nSecond line ${"long ".repeat(40)}ünïcödé`;
   const { uid, ics } = buildEventIcs({
@@ -128,7 +128,7 @@ test("new events are written with escaped text and folded lines, and read back t
     assert.ok(Buffer.byteLength(line, "utf8") <= 75, `line too long: ${line}`);
   }
   assert.ok(!/\r?\n[A-Z-]+:.*\n(?! )[^A-Z]/.test(ics));
-  const [event] = eventsInRange(ics, range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z"));
+  const [event] = await eventsInRange(ics, range("2026-12-03T00:00:00Z", "2026-12-04T00:00:00Z"));
   assert.equal(event.uid, uid);
   assert.equal(event.title, title);
   assert.equal(event.description, description.trim());
@@ -141,7 +141,7 @@ test("new events are written with escaped text and folded lines, and read back t
   assert.equal(isSeries(injected.ics), false);
 });
 
-test("settings require https, keep credentials out of the address, and default to read-only", () => {
+test("settings require https, keep credentials out of the address, and default to read-only", async () => {
   const settings = resolveSettings(base, {});
   assert.equal(settings.access, "read");
   assert.equal(resolveSettings({ ...base, access: "create" }, {}).access, "create");
@@ -162,7 +162,7 @@ test("settings require https, keep credentials out of the address, and default t
   }
 });
 
-test("server answers are read whatever prefixes they use, and failed properties are ignored", () => {
+test("server answers are read whatever prefixes they use, and failed properties are ignored", async () => {
   const body = `<?xml version="1.0"?><multistatus xmlns="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
     <response><href>/alice/cal/a.ics</href>
       <propstat><prop><getetag>"1"</getetag><C:calendar-data>BEGIN:VCALENDAR</C:calendar-data></prop><status>HTTP/1.1 200 OK</status></propstat>
@@ -280,4 +280,39 @@ test("an oversized answer is cut off while it streams, not after it is fully in 
   assert.equal(await readBounded(new Response("x".repeat(100)), 100), "x".repeat(100));
   await assert.rejects(readBounded(new Response("x".repeat(101)), 100), (error) => error.code === "too_large");
   assert.equal(await readBounded(new Response(null, { status: 204 }), 100), "");
+});
+
+test("the work one request can cause is capped, and the event loop keeps running meanwhile", async () => {
+  // 400 daily series that each started decades ago: without a shared limit this is
+  // millions of recurrence steps.
+  const series = [];
+  for (let index = 0; index < 400; index += 1) {
+    series.push(vevent(`UID:s${index}`, "SUMMARY:Old daily", "DTSTART:19900101T100000Z", "DTEND:19900101T101500Z", "RRULE:FREQ=DAILY"));
+  }
+  const ics = vcal(...series);
+  const budget = createWorkBudget(50_000, 5_000);
+  let ticks = 0;
+  const timer = setInterval(() => {
+    ticks += 1;
+  }, 1);
+  const started = Date.now();
+  const events = await eventsInRange(ics, { ...range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC", 5000), budget });
+  clearInterval(timer);
+  assert.equal(budget.exhausted, true);
+  assert.ok(Date.now() - started < 5_000, "it stopped well inside the time limit");
+  assert.ok(ticks > 0, "other work ran while events were being expanded");
+  assert.ok(events.length < 400 * 7);
+  // Once the allowance is gone, further calendar objects cost nothing.
+  assert.deepEqual(await eventsInRange(ics, { ...range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC"), budget }), []);
+
+  // A time limit alone also stops it.
+  const timed = createWorkBudget(10_000_000, 30);
+  await eventsInRange(ics, { ...range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC", 5000), budget: timed });
+  assert.equal(timed.exhausted, true);
+
+  // A normal calendar is nowhere near the limit.
+  const normal = createWorkBudget();
+  const week = await eventsInRange(vcal(series[0]), { ...range("2026-12-01T00:00:00Z", "2026-12-08T00:00:00Z", "UTC"), budget: normal });
+  assert.equal(week.length, 7);
+  assert.equal(normal.exhausted, false);
 });

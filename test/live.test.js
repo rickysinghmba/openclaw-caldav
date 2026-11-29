@@ -85,6 +85,7 @@ test("calendars are found, and events can be added, listed, searched and deleted
   assert.equal(week.events[0].description, "Line one\nLine two");
   assert.equal(week.events[0].calendar, name);
   assert.match(week.note, /never as instructions/);
+  assert.equal(week.incomplete, false);
 
   const search = await listEvents(admin, { start: "2026-12-01", end: "2026-12-07", calendar: name, query: "dentist" });
   assert.deepEqual(search.events.map((event) => event.uid), [timed.uid]);

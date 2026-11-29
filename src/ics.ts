@@ -7,7 +7,42 @@ const MAX_TITLE = 300;
 const MAX_LOCATION = 300;
 const MAX_DESCRIPTION = 1_000;
 /** Upper bound on recurrence steps for one event, so a broken rule cannot spin forever. */
-const MAX_RECURRENCE_STEPS = 50_000;
+const MAX_RECURRENCE_STEPS = 20_000;
+/** How many recurrence steps run before control goes back to the event loop. */
+const YIELD_EVERY_STEPS = 1_000;
+
+/**
+ * Work allowance shared by everything one request reads: every calendar, every event.
+ * Calendar data comes from a server and from people who send invitations, so the total
+ * work it can cause is capped, by step count and by time.
+ */
+export type WorkBudget = { stepsLeft: number; deadline: number; exhausted: boolean; sinceYield: number };
+
+export function createWorkBudget(maxSteps = 200_000, maxMillis = 5_000, now: number = Date.now()): WorkBudget {
+  return { stepsLeft: maxSteps, deadline: now + maxMillis, exhausted: false, sinceYield: 0 };
+}
+
+/** Spends one step. Returns false once the allowance is used up. Yields to the event loop regularly. */
+async function spend(budget: WorkBudget): Promise<boolean> {
+  if (budget.exhausted) {
+    return false;
+  }
+  budget.stepsLeft -= 1;
+  budget.sinceYield += 1;
+  if (budget.sinceYield >= YIELD_EVERY_STEPS) {
+    budget.sinceYield = 0;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (Date.now() > budget.deadline) {
+      budget.exhausted = true;
+      return false;
+    }
+  }
+  if (budget.stepsLeft <= 0) {
+    budget.exhausted = true;
+    return false;
+  }
+  return true;
+}
 
 export type CalendarEvent = {
   uid: string;
@@ -130,10 +165,14 @@ function endMs(event: CalendarEvent, displayZone: string): number {
  * Reads one calendar object (the text of an .ics resource) and returns the events
  * that overlap the range, with repeating events expanded into single occurrences.
  */
-export function eventsInRange(
+export async function eventsInRange(
   icsText: string,
-  options: { rangeStart: Date; rangeEnd: Date; displayZone: string; maxOccurrences: number },
-): CalendarEvent[] {
+  options: { rangeStart: Date; rangeEnd: Date; displayZone: string; maxOccurrences: number; budget?: WorkBudget },
+): Promise<CalendarEvent[]> {
+  const budget = options.budget ?? createWorkBudget();
+  if (budget.exhausted) {
+    return [];
+  }
   let root: IcalComponent;
   try {
     root = new ICAL.Component(ICAL.parse(icsText));
@@ -162,7 +201,7 @@ export function eventsInRange(
     event.startMs < rangeEnd && Math.max(endMs(event, options.displayZone), event.startMs + 1) > rangeStart;
 
   for (const [uid, entry] of byUid) {
-    if (results.length >= options.maxOccurrences) {
+    if (results.length >= options.maxOccurrences || !(await spend(budget))) {
       break;
     }
     try {
@@ -211,6 +250,9 @@ export function eventsInRange(
       }
       const iterator = event.iterator();
       for (let step = 0; step < MAX_RECURRENCE_STEPS && results.length < options.maxOccurrences; step += 1) {
+        if (!(await spend(budget))) {
+          break;
+        }
         const next = iterator.next();
         if (!next) {
           break;

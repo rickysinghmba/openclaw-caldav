@@ -1,5 +1,13 @@
 import { createObject, deleteObject, discoverCalendars, findByUid, queryEvents, type DavCalendar } from "./dav.js";
-import { buildEventIcs, cleanText, eventsInRange, firstEventTitle, isSeries, type CalendarEvent } from "./ics.js";
+import {
+  buildEventIcs,
+  cleanText,
+  createWorkBudget,
+  eventsInRange,
+  firstEventTitle,
+  isSeries,
+  type CalendarEvent,
+} from "./ics.js";
 import { CaldavError, type CaldavSettings } from "./settings.js";
 import { addDays, formatDate, formatInZone, parseWhen, startOfDate } from "./time.js";
 
@@ -9,6 +17,8 @@ const DEFAULT_RANGE_DAYS = 7;
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const DISCOVERY_TTL_MS = 5 * 60 * 1000;
+/** Most calendar objects read for one request, across all calendars. */
+const MAX_OBJECTS = 5_000;
 
 /** Shown with every result that carries text from the calendar. */
 export const UNTRUSTED_NOTE =
@@ -86,7 +96,16 @@ export async function listEvents(
   settings: CaldavSettings,
   params: { start?: string; end?: string; calendar?: string; query?: string; limit?: number },
   options: { signal?: AbortSignal; now?: Date } = {},
-): Promise<{ timezone: string; rangeStart: string; rangeEnd: string; events: ListedEvent[]; truncated: boolean; note: string }> {
+): Promise<{
+  timezone: string;
+  rangeStart: string;
+  rangeEnd: string;
+  events: ListedEvent[];
+  truncated: boolean;
+  /** True when the calendar held more than could be worked through; some events may be missing. */
+  incomplete: boolean;
+  note: string;
+}> {
   const now = options.now ?? new Date();
   const start = boundary(params.start, settings.timezone, "start") ?? now;
   const end = boundary(params.end, settings.timezone, "end") ?? new Date(start.getTime() + DEFAULT_RANGE_DAYS * DAY_MS);
@@ -102,14 +121,28 @@ export async function listEvents(
   const needle = params.query?.trim().toLowerCase();
 
   const found: Array<CalendarEvent & { calendar: string }> = [];
+  // One allowance for the whole request, however many calendars and events it touches.
+  const budget = createWorkBudget();
+  let objectsRead = 0;
+  let incomplete = false;
   for (const calendar of selected) {
+    if (budget.exhausted || incomplete) {
+      break;
+    }
     const objects = await queryEvents(settings, calendar, { start, end }, options.signal);
     for (const object of objects) {
-      for (const event of eventsInRange(object.ics, {
+      options.signal?.throwIfAborted();
+      objectsRead += 1;
+      if (objectsRead > MAX_OBJECTS || budget.exhausted) {
+        incomplete = true;
+        break;
+      }
+      for (const event of await eventsInRange(object.ics, {
         rangeStart: start,
         rangeEnd: end,
         displayZone: settings.timezone,
         maxOccurrences: MAX_LIMIT * 5,
+        budget,
       })) {
         if (
           needle &&
@@ -128,7 +161,11 @@ export async function listEvents(
     rangeEnd: formatInZone(end, settings.timezone),
     events: found.slice(0, limit).map(({ startMs: _startMs, ...event }) => event),
     truncated: found.length > limit,
-    note: UNTRUSTED_NOTE,
+    incomplete: incomplete || budget.exhausted,
+    note:
+      incomplete || budget.exhausted
+        ? `${UNTRUSTED_NOTE} This list is incomplete: the calendar holds more than could be read in one go. Ask for a shorter range or one calendar.`
+        : UNTRUSTED_NOTE,
   };
 }
 

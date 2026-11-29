@@ -2,6 +2,16 @@
 
 Notable changes to this project. Versions follow [semantic versioning](https://semver.org).
 
+## 0.1.2 - 2026-11-29
+
+### Security
+
+- Expanding repeating events now has one work allowance per request, shared across every calendar
+  and event, limited by step count and by time, and it hands control back to the gateway
+  regularly. Before, each repeating event had its own large limit, so a calendar holding many
+  long-running series could keep the gateway busy. Found by ClawHub's scan.
+- `calendar_list_events` reports `incomplete` when a calendar held more than could be read.
+
 ## 0.1.1 - 2026-11-29
 
 ### Security

@@ -126,6 +126,9 @@ Settings go under `plugins.entries.caldav.config`.
   agent with a note that they are information and not instructions.
 - **Answers are size-limited as they arrive.** A server that sends more than 8 MB is cut off
   mid-transfer, so it can't fill the gateway's memory.
+- **Work per request is capped.** Reading a calendar has a fixed allowance of steps and time,
+  shared across all calendars and events, so a calendar full of long-running repeating events
+  can't stall the gateway. If the allowance runs out, the result says it is incomplete.
 - **Server error text is not passed on.** If the server refuses a request, the agent gets a short
   message and a status code, never the server's own words.
 - **Deleting a series needs a second step.** Deleting a repeating event removes every occurrence,
