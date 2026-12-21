@@ -4,7 +4,7 @@ import http from "node:http";
 import { test } from "node:test";
 import { createEvent } from "../dist/calendar.js";
 import { davRequest, parseMultistatus, readBounded } from "../dist/dav.js";
-import { buildEventIcs, cleanText, createWorkBudget, eventsInRange, isSeries } from "../dist/ics.js";
+import { buildEventIcs, buildTaskIcs, cleanText, completeTaskIcs, createWorkBudget, eventsInRange, expandTasks, isSeries } from "../dist/ics.js";
 import { expandIsolated, inspectIsolated } from "../dist/isolate.js";
 import { CaldavError, resolveSettings } from "../dist/settings.js";
 import { formatInZone, parseWhen, wallTimeToInstant } from "../dist/time.js";
@@ -140,6 +140,51 @@ test("new events are written with escaped text and folded lines, and read back t
   const injected = buildEventIcs({ title: "x\r\nRRULE:FREQ=SECONDLY", allDay: false, start: new Date("2026-12-03T14:00:00Z"), end: new Date("2026-12-03T15:00:00Z") });
   assert.ok(!/^RRULE/m.test(injected.ics));
   assert.equal(isSeries(injected.ics), false);
+});
+
+test("tasks are built, listed and completed as VTODO objects", () => {
+  const built = buildTaskIcs({
+    title: "Renew; passport, please",
+    description: "Bring ID\nand forms",
+    due: { date: { year: 2026, month: 12, day: 9 } },
+  });
+  assert.match(built.ics, /BEGIN:VTODO\r\n/);
+  assert.match(built.ics, /SUMMARY:Renew\; passport\\, please\r\n/);
+  assert.match(built.ics, /DUE;VALUE=DATE:20261209\r\n/);
+
+  const listed = expandTasks({
+    objects: [{ ics: built.ics, calendar: "Tasks" }],
+    displayZone: BERLIN,
+    includeCompleted: false,
+    maxTasks: 50,
+  });
+  assert.equal(listed.incomplete, false);
+  assert.deepEqual(
+    [listed.tasks[0].uid, listed.tasks[0].title, listed.tasks[0].due, listed.tasks[0].completed, listed.tasks[0].calendar],
+    [built.uid, "Renew; passport, please", "2026-12-09", false, "Tasks"],
+  );
+
+  const completed = completeTaskIcs(built.ics);
+  assert.match(completed.ics, /STATUS:COMPLETED\r\n/);
+  assert.match(completed.ics, /PERCENT-COMPLETE:100\r\n/);
+  assert.match(completed.ics, /COMPLETED:\d{8}T\d{6}Z\r\n/);
+  const completedList = expandTasks({
+    objects: [{ ics: completed.ics, calendar: "Tasks" }],
+    displayZone: BERLIN,
+    includeCompleted: true,
+    maxTasks: 50,
+  });
+  assert.equal(completedList.tasks[0].completed, true);
+  assert.equal(completedList.tasks[0].percentComplete, 100);
+  assert.equal(
+    expandTasks({
+      objects: [{ ics: completed.ics, calendar: "Tasks" }],
+      displayZone: BERLIN,
+      includeCompleted: false,
+      maxTasks: 50,
+    }).tasks.length,
+    0,
+  );
 });
 
 test("settings require https, keep credentials out of the address, and default to read-only", async () => {

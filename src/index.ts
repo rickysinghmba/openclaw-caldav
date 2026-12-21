@@ -1,6 +1,6 @@
 import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
 import { Type } from "typebox";
-import { createEvent, deleteEvent, listCalendars, listEvents } from "./calendar.js";
+import { completeTask, createEvent, createTask, deleteEvent, deleteTask, listCalendars, listEvents, listTasks } from "./calendar.js";
 import { resolveSettings } from "./settings.js";
 
 const configSchema = Type.Object(
@@ -59,7 +59,7 @@ export default defineToolPlugin({
   id: "caldav",
   name: "CalDAV Calendar",
   description:
-    "Read your calendar and add events on any CalDAV server: Nextcloud, Fastmail, iCloud, Radicale, Baikal and others. Read-only unless you allow more.",
+    "Read and manage calendar events and tasks on any CalDAV server: Nextcloud, Fastmail, iCloud, Radicale, Baikal and others. Read-only unless you allow more.",
   configSchema,
   tools: (tool) => [
     tool({
@@ -178,6 +178,122 @@ export default defineToolPlugin({
       async execute(params, config, context) {
         context.signal?.throwIfAborted();
         return await deleteEvent(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_list_tasks",
+      label: "List calendar tasks",
+      description:
+        "List tasks (VTODO items) from the user's task calendars. Use it to answer what needs doing or to find a task before completing or deleting it.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        calendar: Type.Optional(Type.String({ description: "Only this task calendar, by name." })),
+        query: Type.Optional(Type.String({ description: "Only tasks whose title or description contains this text." })),
+        includeCompleted: Type.Optional(Type.Boolean({ description: "Include completed tasks. Default false." })),
+        limit: Type.Optional(Type.Number({ description: "Most tasks to return. Default 50, at most 200.", minimum: 1, maximum: 200 })),
+      }),
+      outputSchema: Type.Object(
+        {
+          timezone: Type.String(),
+          tasks: Type.Array(
+            Type.Object(
+              {
+                uid: Type.String(),
+                title: Type.String(),
+                calendar: Type.String(),
+                completed: Type.Boolean(),
+                status: Type.Optional(Type.String()),
+                percentComplete: Type.Optional(Type.Number()),
+                due: Type.Optional(Type.String()),
+                dueAllDay: Type.Optional(Type.Boolean()),
+                description: Type.Optional(Type.String()),
+                priority: Type.Optional(Type.Number()),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+          truncated: Type.Boolean(),
+          incomplete: Type.Boolean(),
+          note: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(params, config, context) {
+        context.signal?.throwIfAborted();
+        return await listTasks(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_create_task",
+      label: "Create calendar task",
+      description: "Create a task (VTODO) in the user's task calendar. Use it only when the user asks to add or remember a task.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        title: Type.String({ description: "Short title of the task." }),
+        due: Type.Optional(Type.String({ description: "Optional due date or date and time, such as 2026-12-03 or 2026-12-03T15:00." })),
+        calendar: Type.Optional(Type.String({ description: "Task calendar name. Default: the configured default calendar." })),
+        description: Type.Optional(Type.String({ description: "Notes for the task." })),
+      }),
+      outputSchema: Type.Object(
+        {
+          created: Type.Boolean(),
+          calendar: Type.String(),
+          uid: Type.String(),
+          title: Type.String(),
+          due: Type.Optional(Type.String()),
+          dueAllDay: Type.Optional(Type.Boolean()),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(params, config, context) {
+        context.signal?.throwIfAborted();
+        return await createTask(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_complete_task",
+      label: "Complete calendar task",
+      description: "Mark a task complete by its uid from calendar_list_tasks. Use it only when the user clearly asks to complete that task.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        uid: Type.String({ description: "The uid of the task, from calendar_list_tasks." }),
+        calendar: Type.Optional(Type.String({ description: "Task calendar name, if known." })),
+      }),
+      outputSchema: Type.Object(
+        {
+          completed: Type.Boolean(),
+          calendar: Type.String(),
+          uid: Type.String(),
+          title: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(params, config, context) {
+        context.signal?.throwIfAborted();
+        return await completeTask(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_delete_task",
+      label: "Delete calendar task",
+      description: "Delete a task by its uid from calendar_list_tasks. Use it only when the user clearly asks to delete that task.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        uid: Type.String({ description: "The uid of the task, from calendar_list_tasks." }),
+        calendar: Type.Optional(Type.String({ description: "Task calendar name, if known." })),
+      }),
+      outputSchema: Type.Object(
+        {
+          deleted: Type.Boolean(),
+          calendar: Type.String(),
+          uid: Type.String(),
+          title: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(params, config, context) {
+        context.signal?.throwIfAborted();
+        return await deleteTask(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
       },
     }),
   ],

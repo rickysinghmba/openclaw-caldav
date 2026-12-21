@@ -1,6 +1,6 @@
-import { createObject, deleteObject, discoverCalendars, findByUid, queryEvents, type DavCalendar } from "./dav.js";
-import { buildEventIcs, cleanText, type CalendarEvent } from "./ics.js";
-import { expandIsolated, inspectIsolated } from "./isolate.js";
+import { createObject, deleteObject, discoverCalendars, findByUid, findTaskByUid, queryEvents, queryTasks, updateObject, type DavCalendar } from "./dav.js";
+import { buildEventIcs, buildTaskIcs, completeTaskIcs, cleanText, type CalendarEvent } from "./ics.js";
+import { expandIsolated, inspectIsolated, tasksIsolated } from "./isolate.js";
 import { CaldavError, type CaldavSettings } from "./settings.js";
 import { addDays, formatDate, formatInZone, parseWhen, startOfDate } from "./time.js";
 
@@ -28,7 +28,7 @@ export function clearDiscoveryCache(): void {
   discoveryCache.clear();
 }
 
-async function allowedCalendars(settings: CaldavSettings, signal?: AbortSignal): Promise<DavCalendar[]> {
+async function allowedCalendars(settings: CaldavSettings, signal?: AbortSignal, component?: "VEVENT" | "VTODO"): Promise<DavCalendar[]> {
   const key = `${settings.server.href}\n${settings.username}`;
   const cached = discoveryCache.get(key);
   let calendars: DavCalendar[];
@@ -38,11 +38,15 @@ async function allowedCalendars(settings: CaldavSettings, signal?: AbortSignal):
     calendars = await discoverCalendars(settings, signal);
     discoveryCache.set(key, { at: Date.now(), calendars });
   }
+  let allowed = calendars;
+  if (component) {
+    allowed = allowed.filter((calendar) => calendar.components.includes(component));
+  }
   if (settings.calendars.length === 0) {
-    return calendars;
+    return allowed;
   }
   const wanted = new Set(settings.calendars.map((name) => name.toLowerCase()));
-  return calendars.filter((calendar) => wanted.has(calendar.name.toLowerCase()));
+  return allowed.filter((calendar) => wanted.has(calendar.name.toLowerCase()));
 }
 
 function pickCalendar(calendars: DavCalendar[], name: string): DavCalendar {
@@ -113,7 +117,7 @@ export async function listEvents(
     throw new CaldavError("bad_time", `The range is too long. Ask for at most ${MAX_RANGE_DAYS} days at a time.`);
   }
   const limit = Math.min(Math.max(Math.trunc(Number(params.limit) || DEFAULT_LIMIT), 1), MAX_LIMIT);
-  const calendars = await allowedCalendars(settings, options.signal);
+  const calendars = await allowedCalendars(settings, options.signal, "VEVENT");
   const selected = params.calendar?.trim() ? [pickCalendar(calendars, params.calendar)] : calendars;
   const needle = params.query?.trim().toLowerCase();
 
@@ -198,7 +202,7 @@ export async function createEvent(
   if (!start) {
     throw new CaldavError("bad_time", "The start is not a date or time this tool understands. Use 2026-12-03 or 2026-12-03T15:00.");
   }
-  const calendars = (await allowedCalendars(settings, options.signal)).filter((calendar) => calendar.writable);
+  const calendars = (await allowedCalendars(settings, options.signal, "VEVENT")).filter((calendar) => calendar.writable);
   const wanted = params.calendar?.trim() || settings.defaultCalendar;
   let calendar: DavCalendar;
   if (wanted) {
@@ -282,7 +286,7 @@ export async function deleteEvent(
   if (!uid || uid.length > 500) {
     throw new CaldavError("bad_event", "Give the uid of the event, as returned by calendar_list_events.");
   }
-  const calendars = await allowedCalendars(settings, options.signal);
+  const calendars = await allowedCalendars(settings, options.signal, "VEVENT");
   const selected = params.calendar?.trim() ? [pickCalendar(calendars, params.calendar)] : calendars;
   for (const calendar of selected) {
     const object = await findByUid(settings, calendar, uid, options.signal);
@@ -300,4 +304,183 @@ export async function deleteEvent(
     return { deleted: true, calendar: calendar.name, uid, title, wasSeries: series };
   }
   throw new CaldavError("not_found", "No event with that uid was found in the calendars this plugin may use.");
+}
+
+export type ListedTask = {
+  uid: string;
+  title: string;
+  calendar: string;
+  completed: boolean;
+  status?: string;
+  percentComplete?: number;
+  due?: string;
+  dueAllDay?: boolean;
+  description?: string;
+  priority?: number;
+};
+
+/** Lists VTODO tasks from task-capable CalDAV collections. */
+export async function listTasks(
+  settings: CaldavSettings,
+  params: { calendar?: string; query?: string; includeCompleted?: boolean; limit?: number },
+  options: { signal?: AbortSignal } = {},
+): Promise<{
+  timezone: string;
+  tasks: ListedTask[];
+  truncated: boolean;
+  incomplete: boolean;
+  note: string;
+}> {
+  const limit = Math.min(Math.max(Math.trunc(Number(params.limit) || DEFAULT_LIMIT), 1), MAX_LIMIT);
+  const calendars = await allowedCalendars(settings, options.signal, "VTODO");
+  const selected = params.calendar?.trim() ? [pickCalendar(calendars, params.calendar)] : calendars;
+  const objects: Array<{ ics: string; calendar: string }> = [];
+  let totalBytes = 0;
+  let incomplete = false;
+  for (const calendar of selected) {
+    for (const object of await queryTasks(settings, calendar, options.signal)) {
+      totalBytes += object.ics.length;
+      if (objects.length >= MAX_OBJECTS || totalBytes > MAX_TOTAL_BYTES) {
+        incomplete = true;
+        break;
+      }
+      objects.push({ ics: object.ics, calendar: calendar.name });
+    }
+    if (incomplete) {
+      break;
+    }
+  }
+  const result = await tasksIsolated(
+    {
+      objects,
+      displayZone: settings.timezone,
+      ...(params.query?.trim() ? { needle: params.query.trim().toLowerCase() } : {}),
+      includeCompleted: params.includeCompleted === true,
+      maxTasks: MAX_COLLECTED_EVENTS,
+    },
+    { ...(options.signal ? { signal: options.signal } : {}) },
+  );
+  const tasks = result.tasks.slice(0, limit);
+  return {
+    timezone: settings.timezone,
+    tasks,
+    truncated: result.tasks.length > limit,
+    incomplete: incomplete || result.incomplete,
+    note:
+      incomplete || result.incomplete
+        ? `${UNTRUSTED_NOTE} This list is incomplete: the task calendars hold more than could be read in one go.`
+        : UNTRUSTED_NOTE,
+  };
+}
+
+export async function createTask(
+  settings: CaldavSettings,
+  params: { title: string; due?: string; calendar?: string; description?: string },
+  options: { signal?: AbortSignal; now?: Date } = {},
+): Promise<{ created: true; calendar: string; uid: string; title: string; due?: string; dueAllDay?: boolean }> {
+  requireAccess(settings, "create");
+  const title = cleanText(params.title, 300);
+  if (!title) {
+    throw new CaldavError("bad_task", "The task needs a title.");
+  }
+  const calendars = (await allowedCalendars(settings, options.signal, "VTODO")).filter((calendar) => calendar.writable);
+  const wanted = params.calendar?.trim() || settings.defaultCalendar;
+  let calendar: DavCalendar;
+  if (wanted) {
+    calendar = pickCalendar(calendars, wanted);
+  } else if (calendars.length === 1) {
+    calendar = calendars[0] as DavCalendar;
+  } else {
+    throw new CaldavError(
+      "calendar_needed",
+      calendars.length === 0
+        ? "There is no task calendar the account can write to."
+        : `Say which task calendar to use. Available: ${calendars.map((item) => item.name).join(", ")}.`,
+    );
+  }
+  let due: { instant?: Date; date?: { year: number; month: number; day: number } } | undefined;
+  let dueAllDay: boolean | undefined;
+  if (params.due?.trim()) {
+    const parsed = parseWhen(params.due, settings.timezone);
+    if (!parsed) {
+      throw new CaldavError("bad_time", "The due date is not a date or time this tool understands.");
+    }
+    if (parsed.kind === "date") {
+      due = { date: { year: parsed.year, month: parsed.month, day: parsed.day } };
+      dueAllDay = true;
+    } else {
+      due = { instant: parsed.instant };
+      dueAllDay = false;
+    }
+  }
+  const text = {
+    title,
+    ...(params.description?.trim() ? { description: params.description } : {}),
+    ...(due ? { due } : {}),
+  };
+  const built = buildTaskIcs(text, options.now);
+  await createObject(settings, calendar, `${built.uid.split("@")[0]}.ics`, built.ics, options.signal);
+  return {
+    created: true,
+    calendar: calendar.name,
+    uid: built.uid,
+    title,
+    ...(due
+      ? dueAllDay
+        ? { due: formatDate(due.date!.year, due.date!.month, due.date!.day), dueAllDay: true }
+        : { due: formatInZone(due.instant!, settings.timezone), dueAllDay: false }
+      : {}),
+  };
+}
+
+export async function completeTask(
+  settings: CaldavSettings,
+  params: { uid: string; calendar?: string },
+  options: { signal?: AbortSignal; now?: Date } = {},
+): Promise<{ completed: true; calendar: string; uid: string; title: string }> {
+  requireAccess(settings, "create");
+  const uid = String(params.uid ?? "").trim();
+  if (!uid || uid.length > 500) {
+    throw new CaldavError("bad_task", "Give the uid of the task, as returned by calendar_list_tasks.");
+  }
+  const calendars = await allowedCalendars(settings, options.signal, "VTODO");
+  const selected = params.calendar?.trim() ? [pickCalendar(calendars, params.calendar)] : calendars;
+  for (const calendar of selected) {
+    const object = await findTaskByUid(settings, calendar, uid, options.signal);
+    if (!object) {
+      continue;
+    }
+    const result = completeTaskIcs(object.ics, options.now);
+    await updateObject(settings, object, result.ics, options.signal);
+    return { completed: true, calendar: calendar.name, uid, title: result.title };
+  }
+  throw new CaldavError("not_found", "No task with that uid was found in the task calendars this plugin may use.");
+}
+
+export async function deleteTask(
+  settings: CaldavSettings,
+  params: { uid: string; calendar?: string },
+  options: { signal?: AbortSignal } = {},
+): Promise<{ deleted: true; calendar: string; uid: string; title: string }> {
+  requireAccess(settings, "full");
+  const uid = String(params.uid ?? "").trim();
+  if (!uid || uid.length > 500) {
+    throw new CaldavError("bad_task", "Give the uid of the task, as returned by calendar_list_tasks.");
+  }
+  const calendars = await allowedCalendars(settings, options.signal, "VTODO");
+  const selected = params.calendar?.trim() ? [pickCalendar(calendars, params.calendar)] : calendars;
+  for (const calendar of selected) {
+    const object = await findTaskByUid(settings, calendar, uid, options.signal);
+    if (!object) {
+      continue;
+    }
+    const result = await tasksIsolated(
+      { objects: [{ ics: object.ics, calendar: calendar.name }], displayZone: settings.timezone, includeCompleted: true, maxTasks: 1 },
+      { ...(options.signal ? { signal: options.signal } : {}) },
+    );
+    const title = result.tasks[0]?.title ?? "(no title)";
+    await deleteObject(settings, object, options.signal);
+    return { deleted: true, calendar: calendar.name, uid, title };
+  }
+  throw new CaldavError("not_found", "No task with that uid was found in the task calendars this plugin may use.");
 }

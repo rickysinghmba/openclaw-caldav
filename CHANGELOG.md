@@ -4,6 +4,13 @@ Notable changes to this project. Versions follow [semantic versioning](https://s
 
 ## 0.1.3 - in this repository, not yet on ClawHub
 
+### Added
+
+- VTODO task support: `calendar_list_tasks`, `calendar_create_task`,
+  `calendar_complete_task` and `calendar_delete_task`.
+- Task calendars are discovered alongside event calendars and are kept behind the same
+  read/create/full access and calendar allowlist settings.
+
 ### Security
 
 - Calendar text is now parsed and expanded in a worker thread. The worker is stopped from outside

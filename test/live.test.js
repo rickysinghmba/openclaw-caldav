@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { clearDiscoveryCache, createEvent, deleteEvent, listCalendars, listEvents } from "../dist/calendar.js";
+import { clearDiscoveryCache, completeTask, createEvent, createTask, deleteEvent, deleteTask, listCalendars, listEvents, listTasks } from "../dist/calendar.js";
 import { davRequest } from "../dist/dav.js";
 import { resolveSettings } from "../dist/settings.js";
 
@@ -41,7 +41,7 @@ async function makeCalendar(settings, slug, name) {
     url: new URL(`/${settings.username}/${slug}/`, settings.server),
     body:
       `<?xml version="1.0"?><c:mkcalendar xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:set><d:prop>` +
-      `<d:displayname>${name}</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/>` +
+      `<d:displayname>${name}</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/><c:comp name="VTODO"/>` +
       `</c:supported-calendar-component-set></d:prop></d:set></c:mkcalendar>`,
   });
   assert.equal(response.status, 201);
@@ -130,6 +130,38 @@ test("a repeating event from another app is expanded, and deleting it needs conf
   assert.equal((await listEvents(admin, { start: "2026-10-01", end: "2026-11-30", calendar: name })).events.length, 4);
   const deleted = await deleteEvent(admin, { uid, deleteSeries: true });
   assert.equal(deleted.wasSeries, true);
+});
+
+test("tasks can be listed, created, completed and deleted", { skip }, async (t) => {
+  const admin = settingsFor("ALICE", { access: "full" });
+  const name = `Tasks ${run}`;
+  await makeCalendar(admin, `tasks-${run}`, name);
+  t.after(() => removeCalendar(admin, `tasks-${run}`));
+
+  const created = await createTask(admin, {
+    title: "Renew passport",
+    due: "2026-12-09",
+    calendar: name,
+    description: "Bring ID",
+  });
+  assert.equal(created.due, "2026-12-09");
+  assert.equal(created.dueAllDay, true);
+
+  const open = await listTasks(admin, { calendar: name });
+  assert.equal(open.tasks.length, 1);
+  assert.deepEqual([open.tasks[0].title, open.tasks[0].due, open.tasks[0].completed], ["Renew passport", "2026-12-09", false]);
+
+  const completed = await completeTask(admin, { uid: created.uid, calendar: name });
+  assert.equal(completed.title, "Renew passport");
+  assert.equal((await listTasks(admin, { calendar: name })).tasks.length, 0);
+  const withCompleted = await listTasks(admin, { calendar: name, includeCompleted: true });
+  assert.equal(withCompleted.tasks.length, 1);
+  assert.equal(withCompleted.tasks[0].completed, true);
+  assert.equal(withCompleted.tasks[0].percentComplete, 100);
+
+  const deleted = await deleteTask(admin, { uid: created.uid, calendar: name });
+  assert.equal(deleted.title, "Renew passport");
+  assert.equal((await listTasks(admin, { calendar: name, includeCompleted: true })).tasks.length, 0);
 });
 
 test("access levels and the calendar allowlist are enforced", { skip }, async (t) => {
