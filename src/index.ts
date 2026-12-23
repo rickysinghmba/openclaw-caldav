@@ -1,6 +1,18 @@
 import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
 import { Type } from "typebox";
-import { completeTask, createEvent, createTask, deleteEvent, deleteTask, listCalendars, listEvents, listTasks } from "./calendar.js";
+import {
+  assignTask,
+  completeTask,
+  createEvent,
+  createTask,
+  deleteEvent,
+  deleteTask,
+  getConnectionInfo,
+  listCalendars,
+  listEvents,
+  listNextEvents,
+  listTasks,
+} from "./calendar.js";
 import { resolveSettings } from "./settings.js";
 
 const configSchema = Type.Object(
@@ -55,6 +67,19 @@ const eventSchema = Type.Object(
   { additionalProperties: false },
 );
 
+const eventsListOutputSchema = Type.Object(
+  {
+    timezone: Type.String(),
+    rangeStart: Type.String(),
+    rangeEnd: Type.String(),
+    events: Type.Array(eventSchema),
+    truncated: Type.Boolean(),
+    incomplete: Type.Boolean(),
+    note: Type.String(),
+  },
+  { additionalProperties: false },
+);
+
 export default defineToolPlugin({
   id: "caldav",
   name: "CalDAV Calendar",
@@ -62,6 +87,39 @@ export default defineToolPlugin({
     "Read and manage calendar events and tasks on any CalDAV server: Nextcloud, Fastmail, iCloud, Radicale, Baikal and others. Read-only unless you allow more.",
   configSchema,
   tools: (tool) => [
+    tool({
+      name: "calendar_get_connection_info",
+      label: "Show calendar connection info",
+      description:
+        "Show the configured CalDAV server address, account name and permitted calendar URLs for connecting a client. The password is never returned.",
+      workspaceAccess: false,
+      parameters: Type.Object({}),
+      outputSchema: Type.Object(
+        {
+          server: Type.String(),
+          username: Type.String(),
+          calendars: Type.Array(
+            Type.Object(
+              {
+                name: Type.String(),
+                url: Type.String(),
+                writable: Type.Boolean(),
+                components: Type.Array(Type.String()),
+              },
+              { additionalProperties: false },
+            ),
+          ),
+          access: Type.String(),
+          timezone: Type.String(),
+          note: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(_params, config, context) {
+        context.signal?.throwIfAborted();
+        return await getConnectionInfo(resolveSettings(config), context.signal);
+      },
+    }),
     tool({
       name: "calendar_list_calendars",
       label: "List calendars",
@@ -99,21 +157,23 @@ export default defineToolPlugin({
         query: Type.Optional(Type.String({ description: "Only events whose title, location or description contains this text." })),
         limit: Type.Optional(Type.Number({ description: "Most events to return. Default 50, at most 200.", minimum: 1, maximum: 200 })),
       }),
-      outputSchema: Type.Object(
-        {
-          timezone: Type.String(),
-          rangeStart: Type.String(),
-          rangeEnd: Type.String(),
-          events: Type.Array(eventSchema),
-          truncated: Type.Boolean(),
-          incomplete: Type.Boolean(),
-          note: Type.String(),
-        },
-        { additionalProperties: false },
-      ),
+      outputSchema: eventsListOutputSchema,
       async execute(params, config, context) {
         context.signal?.throwIfAborted();
         return await listEvents(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_next_events",
+      label: "Show next calendar events",
+      description:
+        "Show events starting from now through the next 7 days, with a maximum of 10 entries. Use this for a concise upcoming-events overview.",
+      workspaceAccess: false,
+      parameters: Type.Object({}),
+      outputSchema: eventsListOutputSchema,
+      async execute(_params, config, context) {
+        context.signal?.throwIfAborted();
+        return await listNextEvents(resolveSettings(config), { ...(context.signal ? { signal: context.signal } : {}) });
       },
     }),
     tool({
@@ -184,12 +244,23 @@ export default defineToolPlugin({
       name: "calendar_list_tasks",
       label: "List calendar tasks",
       description:
-        "List tasks (VTODO items) from the user's task calendars. Use it to answer what needs doing or to find a task before completing or deleting it.",
+        "List tasks (VTODO items) from the user's task calendars, optionally filtered by assignee, status, inclusive due-date range, calendar or text. Use it to answer what needs doing or find a task.",
       workspaceAccess: false,
       parameters: Type.Object({
         calendar: Type.Optional(Type.String({ description: "Only this task calendar, by name." })),
         query: Type.Optional(Type.String({ description: "Only tasks whose title or description contains this text." })),
-        includeCompleted: Type.Optional(Type.Boolean({ description: "Include completed tasks. Default false." })),
+        assignee: Type.Optional(Type.String({ description: "Only tasks assigned to this email address." })),
+        status: Type.Optional(
+          Type.Union([
+            Type.Literal("NEEDS-ACTION"),
+            Type.Literal("IN-PROCESS"),
+            Type.Literal("COMPLETED"),
+            Type.Literal("CANCELLED"),
+          ], { description: "Only tasks with this status. COMPLETED includes completed tasks even when includeCompleted is false." }),
+        ),
+        dueAfter: Type.Optional(Type.String({ description: "Only tasks due on or after this date (inclusive), YYYY-MM-DD." })),
+        dueBefore: Type.Optional(Type.String({ description: "Only tasks due on or before this date (inclusive), YYYY-MM-DD." })),
+        includeCompleted: Type.Optional(Type.Boolean({ description: "Include completed tasks. Default false; a COMPLETED status filter includes them." })),
         limit: Type.Optional(Type.Number({ description: "Most tasks to return. Default 50, at most 200.", minimum: 1, maximum: 200 })),
       }),
       outputSchema: Type.Object(
@@ -202,6 +273,7 @@ export default defineToolPlugin({
                 title: Type.String(),
                 calendar: Type.String(),
                 completed: Type.Boolean(),
+                assignees: Type.Optional(Type.Array(Type.String())),
                 status: Type.Optional(Type.String()),
                 percentComplete: Type.Optional(Type.Number()),
                 due: Type.Optional(Type.String()),
@@ -226,13 +298,15 @@ export default defineToolPlugin({
     tool({
       name: "calendar_create_task",
       label: "Create calendar task",
-      description: "Create a task (VTODO) in the user's task calendar. Use it only when the user asks to add or remember a task.",
+      description:
+        "Create a task (VTODO) in the user's task calendar. An optional assignee email is stored as an attendee; this does not send an invitation.",
       workspaceAccess: false,
       parameters: Type.Object({
         title: Type.String({ description: "Short title of the task." }),
         due: Type.Optional(Type.String({ description: "Optional due date or date and time, such as 2026-12-03 or 2026-12-03T15:00." })),
         calendar: Type.Optional(Type.String({ description: "Task calendar name. Default: the configured default calendar." })),
         description: Type.Optional(Type.String({ description: "Notes for the task." })),
+        assignee: Type.Optional(Type.String({ description: "Email address of the person assigned to the task. Does not send an invitation." })),
       }),
       outputSchema: Type.Object(
         {
@@ -240,6 +314,7 @@ export default defineToolPlugin({
           calendar: Type.String(),
           uid: Type.String(),
           title: Type.String(),
+          assignee: Type.Optional(Type.String()),
           due: Type.Optional(Type.String()),
           dueAllDay: Type.Optional(Type.Boolean()),
         },
@@ -248,6 +323,32 @@ export default defineToolPlugin({
       async execute(params, config, context) {
         context.signal?.throwIfAborted();
         return await createTask(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
+      },
+    }),
+    tool({
+      name: "calendar_assign_task",
+      label: "Assign calendar task",
+      description:
+        "Assign or reassign a task to one email address. The address is stored as the VTODO attendee; this does not send an invitation and replaces existing attendees.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        uid: Type.String({ description: "The uid of the task, from calendar_list_tasks." }),
+        assignee: Type.String({ description: "Email address of the person assigned to the task." }),
+        calendar: Type.Optional(Type.String({ description: "Task calendar name, if known." })),
+      }),
+      outputSchema: Type.Object(
+        {
+          assigned: Type.Boolean(),
+          calendar: Type.String(),
+          uid: Type.String(),
+          title: Type.String(),
+          assignee: Type.String(),
+        },
+        { additionalProperties: false },
+      ),
+      async execute(params, config, context) {
+        context.signal?.throwIfAborted();
+        return await assignTask(resolveSettings(config), params, { ...(context.signal ? { signal: context.signal } : {}) });
       },
     }),
     tool({

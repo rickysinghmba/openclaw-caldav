@@ -5,7 +5,18 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import { clearDiscoveryCache, completeTask, createEvent, createTask, deleteEvent, deleteTask, listCalendars, listEvents, listTasks } from "../dist/calendar.js";
+import {
+  assignTask,
+  clearDiscoveryCache,
+  completeTask,
+  createEvent,
+  createTask,
+  deleteEvent,
+  deleteTask,
+  listCalendars,
+  listEvents,
+  listTasks,
+} from "../dist/calendar.js";
 import { davRequest } from "../dist/dav.js";
 import { resolveSettings } from "../dist/settings.js";
 
@@ -143,6 +154,7 @@ test("tasks can be listed, created, completed and deleted", { skip }, async (t) 
     due: "2026-12-09",
     calendar: name,
     description: "Bring ID",
+    assignee: "alice@example.org",
   });
   assert.equal(created.due, "2026-12-09");
   assert.equal(created.dueAllDay, true);
@@ -150,6 +162,17 @@ test("tasks can be listed, created, completed and deleted", { skip }, async (t) 
   const open = await listTasks(admin, { calendar: name });
   assert.equal(open.tasks.length, 1);
   assert.deepEqual([open.tasks[0].title, open.tasks[0].due, open.tasks[0].completed], ["Renew passport", "2026-12-09", false]);
+  assert.deepEqual(open.tasks[0].assignees, ["alice@example.org"]);
+  const assigned = await assignTask(admin, { uid: created.uid, calendar: name, assignee: "bob@example.org" });
+  assert.equal(assigned.assignee, "bob@example.org");
+  const filtered = await listTasks(admin, {
+    calendar: name,
+    assignee: "bob@example.org",
+    status: "NEEDS-ACTION",
+    dueAfter: "2026-12-09",
+    dueBefore: "2026-12-09",
+  });
+  assert.deepEqual(filtered.tasks.map((task) => task.uid), [created.uid]);
 
   const completed = await completeTask(admin, { uid: created.uid, calendar: name });
   assert.equal(completed.title, "Renew passport");

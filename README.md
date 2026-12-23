@@ -88,12 +88,15 @@ Set `access` to `"full"` to also let it delete events.
 
 | Tool | What it does | Needs |
 | --- | --- | --- |
+| `calendar_get_connection_info` | Shows the CalDAV server address, account name and permitted calendar URLs. The password is never returned. | `read` |
 | `calendar_list_calendars` | Lists your calendars and what the agent may do. | `read` |
 | `calendar_list_events` | Lists events in a time range, in one calendar or all, with an optional text search. | `read` |
+| `calendar_next_events` | Shows events over the next 7 days, capped at 10 entries. | `read` |
 | `calendar_create_event` | Adds a single timed or all-day event. | `create` |
 | `calendar_delete_event` | Deletes an event. A repeating event needs an explicit confirmation flag. | `full` |
-| `calendar_list_tasks` | Lists tasks from task-capable calendars, with optional search and completed tasks. | `read` |
-| `calendar_create_task` | Creates a task with an optional due date or time. | `create` |
+| `calendar_list_tasks` | Lists tasks from task-capable calendars, with optional filters for assignee, status, due-date range, calendar and text. | `read` |
+| `calendar_create_task` | Creates a task with an optional due date, time or assignee. | `create` |
+| `calendar_assign_task` | Assigns or reassigns a task to one email address. Replaces existing attendees; does not send an invitation. | `create` |
 | `calendar_complete_task` | Marks a task complete. | `create` |
 | `calendar_delete_task` | Deletes a task. | `full` |
 
@@ -119,6 +122,9 @@ Settings go under `plugins.entries.caldav.config`.
   refusal happens before the server is contacted.
 - **Only your calendars.** With `calendars` set, the agent can't list, search, add to or delete
   from any other calendar on the account.
+- **Task assignment is stored on the task.** Assignees are represented as VTODO attendees.
+  Assigning a task does not send an invitation; the shared calendar client/server handles
+  synchronization and any notifications.
 - **The password goes to one place.** The server address must be `https`, except for a server on
   this machine. Redirects to another host are refused, so the password is never sent elsewhere.
 - **Repeating events are expanded.** A weekly meeting shows up on each date, at the right clock

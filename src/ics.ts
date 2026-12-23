@@ -77,6 +77,7 @@ export type CalendarTask = {
   uid: string;
   title: string;
   completed: boolean;
+  assignees?: string[];
   status?: string;
   percentComplete?: number;
   due?: string;
@@ -381,6 +382,10 @@ export type TaskRequest = {
   objects: Array<{ ics: string; calendar: string }>;
   displayZone: string;
   needle?: string;
+  assignee?: string;
+  status?: string;
+  dueAfter?: string;
+  dueBefore?: string;
   includeCompleted: boolean;
   maxTasks: number;
 };
@@ -408,12 +413,26 @@ export function expandTasks(request: TaskRequest): TaskResult {
       const percentValue = vtodo.getFirstPropertyValue("percent-complete");
       const percent = typeof percentValue === "number" ? Math.min(100, Math.max(0, Math.trunc(percentValue))) : undefined;
       const completed = status === "COMPLETED" || percent === 100;
-      if (completed && !request.includeCompleted) {
+      const effectiveStatus = completed ? "COMPLETED" : status || "NEEDS-ACTION";
+      if (completed && !request.includeCompleted && request.status !== "COMPLETED") {
+        continue;
+      }
+      if (request.status && effectiveStatus !== request.status) {
         continue;
       }
       const description = cleanText(vtodo.getFirstPropertyValue("description"), MAX_DESCRIPTION);
       const priorityValue = vtodo.getFirstPropertyValue("priority");
       const priority = typeof priorityValue === "number" ? priorityValue : undefined;
+      const assignees = [...new Set(
+        vtodo
+          .getAllProperties("attendee")
+          .slice(0, 50)
+          .map((property) => taskAttendeeAddress(property.getFirstValue()))
+          .filter((assignee): assignee is string => Boolean(assignee)),
+      )];
+      if (request.assignee && !assignees.some((assignee) => assignee.toLowerCase() === request.assignee?.toLowerCase())) {
+        continue;
+      }
       const dueProperty = vtodo.getFirstProperty("due");
       let due: string | undefined;
       let dueAllDay: boolean | undefined;
@@ -425,6 +444,16 @@ export function expandTasks(request: TaskRequest): TaskResult {
             ? formatDate(value.year, value.month, value.day)
             : formatInZone(toInstant(value, zoneOfProperty(vtodo, "due", request.displayZone)), request.displayZone);
         }
+      }
+      const dueDate = due?.slice(0, 10);
+      if ((request.dueAfter || request.dueBefore) && !dueDate) {
+        continue;
+      }
+      if (request.dueAfter && dueDate! < request.dueAfter) {
+        continue;
+      }
+      if (request.dueBefore && dueDate! > request.dueBefore) {
+        continue;
       }
       if (
         request.needle &&
@@ -440,6 +469,7 @@ export function expandTasks(request: TaskRequest): TaskResult {
         uid,
         title,
         completed,
+        ...(assignees.length ? { assignees } : {}),
         ...(status ? { status } : {}),
         ...(percent !== undefined ? { percentComplete: percent } : {}),
         ...(due ? { due, dueAllDay } : {}),
@@ -554,8 +584,69 @@ export function buildEventIcs(event: NewEvent, now: Date = new Date()): { uid: s
 export type NewTask = {
   title: string;
   description?: string;
+  assignee?: string;
   due?: { instant?: Date; date?: { year: number; month: number; day: number } };
 };
+
+const TASK_ASSIGNEE_PATTERN =
+  /^[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)*$/i;
+
+export function normalizeTaskAssignee(value: string): string {
+  const assignee = String(value ?? "").trim();
+  const localPart = assignee.split("@")[0] ?? "";
+  if (
+    assignee.length > 254 ||
+    !TASK_ASSIGNEE_PATTERN.test(assignee) ||
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..")
+  ) {
+    throw new CaldavError("bad_task", "Give a valid email address for the task assignee.");
+  }
+  return assignee;
+}
+
+function taskAttendeeAddress(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.toLowerCase().startsWith("mailto:")) {
+    return undefined;
+  }
+  let address: string;
+  try {
+    address = decodeURIComponent(value.slice("mailto:".length));
+  } catch (error) {
+    if (error instanceof URIError) {
+      return undefined;
+    }
+    throw error;
+  }
+  try {
+    return normalizeTaskAssignee(address);
+  } catch (error) {
+    if (error instanceof CaldavError && error.code === "bad_task") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+function taskAttendeeProperty(assignee: string): InstanceType<typeof ICAL.Property> {
+  const encodedAddress = assignee
+    .split("@")
+    .map((part) =>
+      encodeURIComponent(part).replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`),
+    )
+    .join("@");
+  const attendee = new ICAL.Property("attendee");
+  attendee.setValue(`mailto:${encodedAddress}`);
+  attendee.setParameter("partstat", "NEEDS-ACTION");
+  attendee.setParameter("role", "REQ-PARTICIPANT");
+  return attendee;
+}
+
+function serializeCalendar(root: IcalComponent): string {
+  const unfolded = root.toString().replace(/\r\n/g, "\n").replace(/\n$/, "");
+  return `${unfolded.split("\n").map(foldLine).join("\r\n")}\r\n`;
+}
 
 /** Builds the text of a new task in a calendar collection. */
 export function buildTaskIcs(task: NewTask, now: Date = new Date()): { uid: string; ics: string } {
@@ -581,8 +672,38 @@ export function buildTaskIcs(task: NewTask, now: Date = new Date()): { uid: stri
   } else if (task.due?.instant) {
     lines.push(`DUE:${utcStamp(task.due.instant)}`);
   }
+  if (task.assignee) {
+    const assignee = normalizeTaskAssignee(task.assignee);
+    const attendee = taskAttendeeProperty(assignee);
+    lines.push(attendee.toICALString());
+  }
   lines.push("END:VTODO", "END:VCALENDAR");
   return { uid, ics: `${lines.map(foldLine).join("\r\n")}\r\n` };
+}
+
+/** Replaces the VTODO's attendee list with one assignee, preserving unrelated task data. */
+export function assignTaskIcs(
+  icsText: string,
+  uid: string,
+  assigneeInput: string,
+  now: Date = new Date(),
+): { ics: string; title: string; assignee: string } {
+  let root: IcalComponent;
+  try {
+    root = new ICAL.Component(ICAL.parse(icsText));
+  } catch {
+    throw new CaldavError("bad_response", "The task data could not be read.");
+  }
+  const vtodo = root.getAllSubcomponents("vtodo").find((item) => cleanText(item.getFirstPropertyValue("uid"), 500) === uid);
+  if (!vtodo) {
+    throw new CaldavError("bad_response", "The task data did not contain the requested task.");
+  }
+  const assignee = normalizeTaskAssignee(assigneeInput);
+  const title = cleanText(vtodo.getFirstPropertyValue("summary"), MAX_TITLE) || "(no title)";
+  vtodo.removeAllProperties("attendee");
+  vtodo.addProperty(taskAttendeeProperty(assignee));
+  vtodo.updatePropertyWithValue("dtstamp", ICAL.Time.fromJSDate(now, true));
+  return { ics: serializeCalendar(root), title, assignee };
 }
 
 /** Returns task text with completion properties updated, while preserving unrelated properties. */
