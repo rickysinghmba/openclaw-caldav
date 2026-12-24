@@ -28,7 +28,6 @@ matters to you or is missing.
 ## Later
 
 - Invitations: see who is invited and whether they accepted.
-- Tasks (VTODO), for servers that keep to-do lists next to calendars.
 - Free/busy lookup for finding a time that suits several calendars.
 - Several accounts.
 

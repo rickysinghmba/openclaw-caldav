@@ -2,9 +2,20 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import http from "node:http";
 import { test } from "node:test";
-import { createEvent } from "../dist/calendar.js";
+import { clearDiscoveryCache, createEvent, getConnectionInfo, listNextEvents } from "../dist/calendar.js";
 import { davRequest, parseMultistatus, readBounded } from "../dist/dav.js";
-import { buildEventIcs, cleanText, createWorkBudget, eventsInRange, isSeries } from "../dist/ics.js";
+import {
+  assignTaskIcs,
+  buildEventIcs,
+  buildTaskIcs,
+  cleanText,
+  completeTaskIcs,
+  createWorkBudget,
+  eventsInRange,
+  expandTasks,
+  isSeries,
+  normalizeTaskAssignee,
+} from "../dist/ics.js";
 import { expandIsolated, inspectIsolated } from "../dist/isolate.js";
 import { CaldavError, resolveSettings } from "../dist/settings.js";
 import { formatInZone, parseWhen, wallTimeToInstant } from "../dist/time.js";
@@ -142,6 +153,92 @@ test("new events are written with escaped text and folded lines, and read back t
   assert.equal(isSeries(injected.ics), false);
 });
 
+test("tasks are built, listed and completed as VTODO objects", () => {
+  const built = buildTaskIcs({
+    title: "Renew; passport, please",
+    description: "Bring ID\nand forms",
+    due: { date: { year: 2026, month: 12, day: 9 } },
+  });
+  assert.match(built.ics, /BEGIN:VTODO\r\n/);
+  assert.match(built.ics, /SUMMARY:Renew\; passport\\, please\r\n/);
+  assert.match(built.ics, /DUE;VALUE=DATE:20261209\r\n/);
+
+  const listed = expandTasks({
+    objects: [{ ics: built.ics, calendar: "Tasks" }],
+    displayZone: BERLIN,
+    includeCompleted: false,
+    maxTasks: 50,
+  });
+  assert.equal(listed.incomplete, false);
+  assert.deepEqual(
+    [listed.tasks[0].uid, listed.tasks[0].title, listed.tasks[0].due, listed.tasks[0].completed, listed.tasks[0].calendar],
+    [built.uid, "Renew; passport, please", "2026-12-09", false, "Tasks"],
+  );
+
+  const completed = completeTaskIcs(built.ics);
+  assert.match(completed.ics, /STATUS:COMPLETED\r\n/);
+  assert.match(completed.ics, /PERCENT-COMPLETE:100\r\n/);
+  assert.match(completed.ics, /COMPLETED:\d{8}T\d{6}Z\r\n/);
+  const completedList = expandTasks({
+    objects: [{ ics: completed.ics, calendar: "Tasks" }],
+    displayZone: BERLIN,
+    includeCompleted: true,
+    maxTasks: 50,
+  });
+  assert.equal(completedList.tasks[0].completed, true);
+  assert.equal(completedList.tasks[0].percentComplete, 100);
+  assert.equal(
+    expandTasks({
+      objects: [{ ics: completed.ics, calendar: "Tasks" }],
+      displayZone: BERLIN,
+      includeCompleted: false,
+      maxTasks: 50,
+    }).tasks.length,
+    0,
+  );
+});
+
+test("tasks can be assigned and filtered by assignee, status and inclusive due dates", () => {
+  const built = buildTaskIcs(
+    {
+      title: "Prepare report",
+      assignee: "alice@example.org",
+      due: { date: { year: 2026, month: 12, day: 9 } },
+    },
+    new Date("2026-12-01T00:00:00Z"),
+  );
+  const withExtraProperty = built.ics.replace("END:VTODO", "X-KEEP:preserved\r\nEND:VTODO");
+  const reassigned = assignTaskIcs(withExtraProperty, built.uid, "bob@example.org", new Date("2026-12-02T00:00:00Z"));
+  assert.equal(reassigned.assignee, "bob@example.org");
+  assert.match(reassigned.ics, /X-KEEP:preserved/);
+  assert.match(reassigned.ics, /ATTENDEE;[^:\r\n]*:mailto:bob@example\.org/);
+  assert.doesNotMatch(reassigned.ics, /mailto:alice@example\.org/);
+  assert.match(reassigned.ics, /DTSTAMP:20261202T000000Z/);
+
+  const request = {
+    objects: [{ ics: reassigned.ics, calendar: "Shared" }],
+    displayZone: BERLIN,
+    assignee: "BOB@example.org",
+    status: "NEEDS-ACTION",
+    dueAfter: "2026-12-09",
+    dueBefore: "2026-12-09",
+    includeCompleted: false,
+    maxTasks: 50,
+  };
+  const matching = expandTasks(request);
+  assert.equal(matching.tasks.length, 1);
+  assert.deepEqual(matching.tasks[0].assignees, ["bob@example.org"]);
+  assert.equal(expandTasks({ ...request, assignee: "someone@example.org" }).tasks.length, 0);
+  assert.equal(expandTasks({ ...request, status: "IN-PROCESS" }).tasks.length, 0);
+  assert.equal(expandTasks({ ...request, dueAfter: "2026-12-10" }).tasks.length, 0);
+  const completed = completeTaskIcs(reassigned.ics, new Date("2026-12-03T00:00:00Z"));
+  assert.equal(
+    expandTasks({ ...request, objects: [{ ics: completed.ics, calendar: "Shared" }], status: "COMPLETED" }).tasks.length,
+    1,
+  );
+  assert.throws(() => normalizeTaskAssignee("bob@example.org\r\nX-ALARM:bad"), /valid email address/);
+});
+
 test("settings require https, keep credentials out of the address, and default to read-only", async () => {
   const settings = resolveSettings(base, {});
   assert.equal(settings.access, "read");
@@ -174,6 +271,106 @@ test("server answers are read whatever prefixes they use, and failed properties 
   assert.equal(response.props.length, 1);
   assert.throws(() => parseMultistatus("<html>login page</html>"), CaldavError);
   assert.throws(() => parseMultistatus("not xml <<<"), CaldavError);
+});
+
+test("connection info shows permitted calendar URLs without returning credentials", async (t) => {
+  const server = http.createServer((req, res) => {
+    let body;
+    if (req.url.startsWith("/dav")) {
+      body = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/alice/principal/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    } else if (req.url === "/alice/principal/") {
+      body = `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/principal/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/alice/calendars/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    } else {
+      body = `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/calendars/work/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    }
+    res.writeHead(207, { "Content-Type": "application/xml" }).end(body);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  clearDiscoveryCache();
+  const settings = resolveSettings(
+    { ...base, server: `http://127.0.0.1:${server.address().port}/dav?access_token=secret` },
+    {},
+  );
+
+  const info = await getConnectionInfo(settings);
+
+  assert.equal(info.server, `http://127.0.0.1:${server.address().port}/dav`);
+  assert.equal(info.username, "alice");
+  assert.deepEqual(info.calendars, [
+    {
+      name: "Work",
+      url: `http://127.0.0.1:${server.address().port}/alice/calendars/work/`,
+      writable: true,
+      components: ["VEVENT"],
+    },
+  ]);
+  assert.match(info.note, /password is not shown/i);
+  assert.doesNotMatch(JSON.stringify(info), /secret|access_token/);
+  clearDiscoveryCache();
+});
+
+test("next events are limited to the first 10 entries within 7 days", async (t) => {
+  const now = new Date("2026-12-01T10:00:00Z");
+  const stamp = (date) => date.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
+  const vevents = Array.from({ length: 12 }, (_, index) => {
+    const start = new Date(now.getTime() + index * 60 * 60 * 1000);
+    const end = new Date(start.getTime() + 15 * 60 * 1000);
+    return [
+      "BEGIN:VEVENT",
+      `UID:upcoming-${index}`,
+      `DTSTART:${stamp(start)}`,
+      `DTEND:${stamp(end)}`,
+      `SUMMARY:Upcoming ${index}`,
+      "END:VEVENT",
+    ].join("\r\n");
+  });
+  const boundaryStart = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  vevents.push(
+    [
+      "BEGIN:VEVENT",
+      "UID:at-seven-days",
+      `DTSTART:${stamp(boundaryStart)}`,
+      `DTEND:${stamp(new Date(boundaryStart.getTime() + 15 * 60 * 1000))}`,
+      "SUMMARY:Outside range",
+      "END:VEVENT",
+    ].join("\r\n"),
+  );
+  const ics = ["BEGIN:VCALENDAR", "VERSION:2.0", ...vevents, "END:VCALENDAR"].join("\r\n");
+  const xmlEscape = (text) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const server = http.createServer((req, res) => {
+    let body;
+    if (req.method === "REPORT") {
+      body = `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/calendars/work/events.ics</d:href><d:propstat><d:prop><c:calendar-data>${xmlEscape(ics)}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    } else if (req.url === "/dav") {
+      body = `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/alice/principal/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    } else if (req.url === "/alice/principal/") {
+      body = `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/principal/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/alice/calendars/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    } else {
+      body = `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/alice/calendars/work/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`;
+    }
+    res.writeHead(207, { "Content-Type": "application/xml" }).end(body);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    clearDiscoveryCache();
+    server.close();
+  });
+  clearDiscoveryCache();
+  const settings = resolveSettings({ ...base, server: `http://127.0.0.1:${server.address().port}/dav` }, {});
+
+  const result = await listNextEvents(settings, { now });
+
+  assert.equal(result.events.length, 10);
+  assert.deepEqual(
+    result.events.map((event) => event.title),
+    Array.from({ length: 10 }, (_, index) => `Upcoming ${index}`),
+  );
+  assert.equal(result.truncated, true);
+  assert.equal(result.incomplete, false);
+  assert.equal(new Date(result.rangeEnd).getTime() - new Date(result.rangeStart).getTime(), 7 * 24 * 60 * 60 * 1000);
 });
 
 test("the password is never sent to another host, and server error text never reaches the caller", async (t) => {

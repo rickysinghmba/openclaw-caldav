@@ -2,7 +2,24 @@
 
 Notable changes to this project. Versions follow [semantic versioning](https://semver.org).
 
-## 0.1.3 - in this repository, not yet on ClawHub
+## 0.2.0 - in this repository, not yet on ClawHub
+
+### Added
+
+- `calendar_get_connection_info` displays the configured server, account name and permitted
+  calendar URLs without revealing the password.
+- `calendar_next_events` shows events over the next 7 days, capped at 10 entries.
+
+- VTODO task support: `calendar_list_tasks`, `calendar_create_task`,
+  `calendar_complete_task` and `calendar_delete_task`.
+- Tasks can be assigned or reassigned to an email address, and filtered by assignee, status or
+  inclusive due-date range. Assignees are stored as VTODO attendees; no invitations are sent.
+
+## 0.1.3 
+
+### Added
+- Task calendars are discovered alongside event calendars and are kept behind the same
+  read/create/full access and calendar allowlist settings.
 
 ### Security
 

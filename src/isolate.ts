@@ -1,5 +1,5 @@
 import { Worker } from "node:worker_threads";
-import type { ExpandRequest, ExpandResult } from "./ics.js";
+import type { ExpandRequest, ExpandResult, TaskRequest, TaskResult } from "./ics.js";
 import { CaldavError } from "./settings.js";
 import type { WorkerJob } from "./worker.js";
 
@@ -61,4 +61,8 @@ export function expandIsolated(request: ExpandRequest, options?: { signal?: Abor
 
 export function inspectIsolated(ics: string, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<{ title: string; series: boolean }> {
   return runIsolated<{ title: string; series: boolean }>({ op: "inspect", ics }, options);
+}
+
+export function tasksIsolated(request: TaskRequest, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<TaskResult> {
+  return runIsolated<TaskResult>({ op: "tasks", request }, options);
 }

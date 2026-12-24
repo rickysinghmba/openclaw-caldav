@@ -1,10 +1,10 @@
 # openclaw-caldav
 
 Calendar tools for [OpenClaw](https://openclaw.ai) that work with any CalDAV server. Your agent can
-tell you what is on your calendar, check whether a time is free, and add events, on the calendar
+tell you what is on your calendar, check whether a time is free, manage events, and manage tasks, on the calendar
 you already use: Nextcloud, Fastmail, iCloud, Radicale, Baïkal and others.
 
-The password stays in OpenClaw's config. The agent gets four typed tools and never sees it, and
+The password stays in OpenClaw's config. The agent gets typed tools and never sees it, and
 it can only look at your calendar unless you allow more.
 
 [![CI](https://github.com/rickysinghmba/openclaw-caldav/actions/workflows/ci.yml/badge.svg)](https://github.com/rickysinghmba/openclaw-caldav/actions/workflows/ci.yml) [![ClawHub](https://img.shields.io/badge/ClawHub-plugin-22D3EE)](https://clawhub.ai/rickysinghmba/plugins/openclaw-caldav) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
@@ -88,10 +88,17 @@ Set `access` to `"full"` to also let it delete events.
 
 | Tool | What it does | Needs |
 | --- | --- | --- |
+| `calendar_get_connection_info` | Shows the CalDAV server address, account name and permitted calendar URLs. The password is never returned. | `read` |
 | `calendar_list_calendars` | Lists your calendars and what the agent may do. | `read` |
 | `calendar_list_events` | Lists events in a time range, in one calendar or all, with an optional text search. | `read` |
+| `calendar_next_events` | Shows events over the next 7 days, capped at 10 entries. | `read` |
 | `calendar_create_event` | Adds a single timed or all-day event. | `create` |
 | `calendar_delete_event` | Deletes an event. A repeating event needs an explicit confirmation flag. | `full` |
+| `calendar_list_tasks` | Lists tasks from task-capable calendars, with optional filters for assignee, status, due-date range, calendar and text. | `read` |
+| `calendar_create_task` | Creates a task with an optional due date, time or assignee. | `create` |
+| `calendar_assign_task` | Assigns or reassigns a task to one email address. Replaces existing attendees; does not send an invitation. | `create` |
+| `calendar_complete_task` | Marks a task complete. | `create` |
+| `calendar_delete_task` | Deletes a task. | `full` |
 
 ## Configuration
 
@@ -115,6 +122,9 @@ Settings go under `plugins.entries.caldav.config`.
   refusal happens before the server is contacted.
 - **Only your calendars.** With `calendars` set, the agent can't list, search, add to or delete
   from any other calendar on the account.
+- **Task assignment is stored on the task.** Assignees are represented as VTODO attendees.
+  Assigning a task does not send an invitation; the shared calendar client/server handles
+  synchronization and any notifications.
 - **The password goes to one place.** The server address must be `https`, except for a server on
   this machine. Redirects to another host are refused, so the password is never sent elsewhere.
 - **Repeating events are expanded.** A weekly meeting shows up on each date, at the right clock
@@ -143,7 +153,7 @@ other tool result. If that is a cloud model, your event details go to that provi
 - Events can be added and deleted, but not changed yet.
 - New events are single events. Repeating events can't be created yet.
 - One occurrence of a repeating event can't be deleted on its own yet.
-- One account. Tasks and invitations are not handled.
+- One account. Invitations are not handled.
 - Events in a time zone this machine doesn't know (some Windows zone names) are read in your
   own time zone.
 

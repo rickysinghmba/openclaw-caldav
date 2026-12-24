@@ -223,6 +223,7 @@ export type DavCalendar = {
   name: string;
   url: URL;
   writable: boolean;
+  components: string[];
 };
 
 async function findPrincipal(settings: CaldavSettings, signal?: AbortSignal): Promise<URL> {
@@ -278,11 +279,16 @@ export async function discoverCalendars(settings: CaldavSettings, signal?: Abort
       continue;
     }
     const components = findProp(response, "supported-calendar-component-set", NS_CALDAV);
+    const componentNames: string[] = [];
     if (components) {
       const names = children(components, "comp", NS_CALDAV).map((comp) => String(comp.attrs.name ?? "").toUpperCase());
-      if (names.length > 0 && !names.includes("VEVENT")) {
-        continue; // a task list or journal, not an event calendar
+      componentNames.push(...names);
+      if (names.length > 0 && !names.includes("VEVENT") && !names.includes("VTODO")) {
+        continue;
       }
+    }
+    if (componentNames.length === 0) {
+      componentNames.push("VEVENT", "VTODO");
     }
     const url = resolveHref(settings, listing.url, response.href);
     const segment = decodeURIComponent(url.pathname.split("/").filter(Boolean).pop() ?? "calendar");
@@ -293,7 +299,7 @@ export async function discoverCalendars(settings: CaldavSettings, signal?: Abort
           (privilege) => child(privilege, "write", NS_DAV) || child(privilege, "write-content", NS_DAV) || child(privilege, "all", NS_DAV),
         )
       : true;
-    calendars.push({ name: (display || segment).slice(0, 200), url, writable });
+    calendars.push({ name: (display || segment).slice(0, 200), url, writable, components: componentNames });
   }
   return calendars;
 }
@@ -334,6 +340,34 @@ export async function findByUid(
   return (await report(settings, calendar, body, signal))[0];
 }
 
+/** Fetches VTODO objects from a task calendar. */
+export async function queryTasks(
+  settings: CaldavSettings,
+  calendar: DavCalendar,
+  signal?: AbortSignal,
+): Promise<DavObject[]> {
+  const body =
+    `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="${NS_CALDAV}">` +
+    `<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">` +
+    `<c:comp-filter name="VTODO"/></c:comp-filter></c:filter></c:calendar-query>`;
+  return await report(settings, calendar, body, signal);
+}
+
+/** Fetches the task object that holds this UID, if any. */
+export async function findTaskByUid(
+  settings: CaldavSettings,
+  calendar: DavCalendar,
+  uid: string,
+  signal?: AbortSignal,
+): Promise<DavObject | undefined> {
+  const body =
+    `<?xml version="1.0" encoding="utf-8"?><c:calendar-query xmlns:d="DAV:" xmlns:c="${NS_CALDAV}">` +
+    `<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">` +
+    `<c:comp-filter name="VTODO"><c:prop-filter name="UID"><c:text-match collation="i;octet">${xmlEscape(uid)}</c:text-match>` +
+    `</c:prop-filter></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
+  return (await report(settings, calendar, body, signal))[0];
+}
+
 async function report(settings: CaldavSettings, calendar: DavCalendar, body: string, signal?: AbortSignal): Promise<DavObject[]> {
   const response = await davRequest(settings, { method: "REPORT", url: calendar.url, depth: "1", body, ...(signal ? { signal } : {}) });
   expectStatus(response, [207], "Reading the calendar");
@@ -367,6 +401,27 @@ export async function createObject(
     ...(signal ? { signal } : {}),
   });
   expectStatus(response, [200, 201, 204], "Saving the event");
+}
+
+/** Updates an existing calendar object, only if it has not changed since it was read. */
+export async function updateObject(
+  settings: CaldavSettings,
+  object: DavObject,
+  ics: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await davRequest(settings, {
+    method: "PUT",
+    url: object.url,
+    body: ics,
+    contentType: "text/calendar; charset=utf-8",
+    ...(object.etag ? { headers: { "If-Match": object.etag } } : {}),
+    ...(signal ? { signal } : {}),
+  });
+  if (response.status === 412) {
+    throw new CaldavError("changed", "The task changed on the server since it was read. Nothing was changed.", 412);
+  }
+  expectStatus(response, [200, 201, 204], "Updating the task");
 }
 
 /** Deletes a calendar object, only if it has not changed since it was read. */
